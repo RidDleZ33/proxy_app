@@ -4,7 +4,7 @@ Dynamic multi-pass context compaction proxy for long coding-agent sessions.
 
 It sits in front of an OpenAI-compatible backend (llama-swap, llama.cpp server, vLLM, …) and/or native Ollama. On each chat request it measures the effective payload, and when that payload crosses a configurable fraction of the model context window it folds older turns into a structured persistent summary. Recent turns stay verbatim.
 
-**Current version:** `v2.4.0-universal` (`__VERSION__` in `app.py`)
+**Current version:** `v2.4.1-universal` (`__VERSION__` in `app.py`)
 
 ---
 
@@ -105,7 +105,7 @@ Hashes used as anchors are computed on the **original** message, so switching th
 - `SUMMARY_MODEL` set to a real name (anything other than empty / `auto`) → use that model on `SUMMARY_BACKEND` (`ollama` or `llamaswap`). `SUMMARY_URL`, if set, overrides the backend base URL for compact calls only.
 - `SUMMARY_MODEL=auto` or empty → compact with the **live chat model on the same backend the client hit**. `/v1` + auto → llama-swap + that request’s model. `/api` + auto → Ollama + that request’s model.
 
-Warning: `auto` on a 70B coder blocks the user’s turn for the entire compact. A small dedicated model (`qwen2.5:3b` on Ollama is the example default) keeps the big coder loaded.
+Warning: `auto` on a 70B coder blocks the user’s turn for the entire compact. A small dedicated model keeps the big coder loaded.
 
 Each compact pass asks for this structure:
 
@@ -115,7 +115,7 @@ Each compact pass asks for this structure:
 4. Abandoned approaches and failures
 5. Current pending task state
 
-`<think>…</think>` tags are stripped from summarizer output. If a pass returns empty or HTTP-errors, compaction is aborted and the previous summary/anchor are kept.
+`<think>…</think>` tags are stripped from summarizer output. If a pass returns empty or HTTP-errors (including model not found), compaction is aborted, an error is logged, and the previous summary/anchor are kept. Full history is forwarded.
 
 After the last successful pass (or on failure, when keep-alive is `0`), `unload_summary_model()` runs if `UNLOAD_SUMMARY_AFTER_COMPACT` is true or `SUMMARY_KEEP_ALIVE` is `0`/`0s`/`0m`:
 
@@ -208,7 +208,7 @@ Used only to decide *when* to compact.
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `SUMMARY_MODEL` | `qwen2.5:3b` | Named model, or `auto` / empty to follow the live chat model. |
+| `SUMMARY_MODEL` | `auto` | Named model, or `auto` / empty to follow the live chat model. |
 | `SUMMARY_BACKEND` | `ollama` | `ollama` or `llamaswap`. Ignored when model is `auto`. |
 | `SUMMARY_URL` | empty | Optional override base URL for compact calls only. |
 | `COMPACT_TIMEOUT` | `900` | HTTP timeout per compact call, seconds. `0` = no socket timeout. |
@@ -257,7 +257,7 @@ curl -s http://127.0.0.1:11435/version
 - **Prefix cache.** Any compact rebuilds the prompt prefix (new system summary). That is expected and rare. Tool truncate/dedupe on ordinary turns is what used to bust cache every time an agent dumped a large or repeated tool result — that is why `TOOL_OUTPUT_MUTATIONS` defaults to `compact_only`.
 - **`INJECT_SYSTEM_DIRECTIVE`.** Injects into the system prompt, not the last user message. Last-user injection moved every turn and invalidated KV.
 - **Anchor miss.** If the client resends a rewritten history whose hashes no longer include `last_anchor`, the proxy logs `[Delta Guard Warning]` and treats the whole conversation as uncompacted. The stored summary is still prepended. Usually this means the client is not replaying the original messages.
-- **Failed compact.** Previous summary and anchor stay. The current turn is forwarded uncompacted. The next turn can try again.
+- **Failed compact.** Previous summary and anchor stay. The current turn is forwarded uncompacted. The next turn can try again. Model-not-found now logs an explicit error.
 - **No user turn after snap.** A fallback user message is inserted so Ollama / llama.cpp do not reject the request.
 - **Image / multimodal.** `estimate_length()` adds 2048 chars per image block or `images[]` entry so vision turns count toward the trigger.
 - **`.env` vs OS env.** OS wins. Safe to bake secrets in Compose and keep `.env` as documentation of the non-secret knobs.
@@ -277,5 +277,6 @@ curl -s http://127.0.0.1:11435/version
 
 ## Changelog (behavior that matters)
 
+- **v2.4.1** — Default `SUMMARY_MODEL=auto`. Explicit ERROR log (including model-not-found) when compaction is skipped; full history still forwarded. Removed residual hard-coded model fallbacks.
 - **v2.4.0** — `TOOL_OUTPUT_MUTATIONS` (`compact_only` / `always` / `never`). Default `compact_only`: live tool results are forwarded verbatim; truncate+dedupe run on the compact overflow copy and on the post-compact active window. `/version` reports the mode.
 - **v2.3.2** — Chat backend follows the client path. `SUMMARY_MODEL=auto` uses that same backend. Directive injects into the system prompt. Default DB is `proxy_cache.db` beside `app.py`. `CHARS_PER_TOKEN=2.55`.
