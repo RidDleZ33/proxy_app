@@ -4,7 +4,7 @@ Dynamic multi-pass context compaction proxy for long coding-agent sessions.
 
 It sits in front of an OpenAI-compatible backend (llama-swap, llama.cpp server, vLLM, …) and/or native Ollama. On each chat request it measures the effective payload, and when that payload crosses a configurable fraction of the model context window it folds older turns into a structured persistent summary. Recent turns stay verbatim.
 
-**Current version:** `v2.4.1-universal` (`__VERSION__` in `app.py`)
+**Current version:** `v2.4.2-universal` (`__VERSION__` in `app.py`)
 
 ---
 

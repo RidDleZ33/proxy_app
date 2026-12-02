@@ -1,6 +1,6 @@
 """
 app.py - Dynamic Multi-Pass Context Compaction Proxy
-Version: v2.4.1-universal
+Version: v2.4.2-universal
 """
 
 import hashlib
@@ -13,7 +13,7 @@ import uuid
 from flask import Flask, jsonify, request, Response
 import requests
 
-__VERSION__ = "v2.4.1-universal"
+__VERSION__ = "v2.4.2-universal"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -791,6 +791,29 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
         active_idx = snap_active_index(uncompacted_conversation, active_idx)
         overflow_delta = uncompacted_conversation[:active_idx]
         recent_untouched = [dict(m) for m in uncompacted_conversation[active_idx:]]
+
+        logger.info(
+            f"[Compaction Plan]: overflow={len(overflow_delta)} msgs "
+            f"({sum(estimate_length(m) for m in overflow_delta)} chars) | "
+            f"active={len(recent_untouched)} msgs "
+            f"({sum(estimate_length(m) for m in recent_untouched)} chars) | "
+            f"active_idx={active_idx}"
+        )
+
+        # Trigger fired but the active-window walk kept everything.
+        # Still compact the older half so we actually call the summarizer.
+        if not overflow_delta and len(uncompacted_conversation) > 1:
+            force_cut = max(1, len(uncompacted_conversation) // 2)
+            force_cut = snap_active_index(uncompacted_conversation, force_cut)
+            if force_cut <= 0:
+                force_cut = 1
+            overflow_delta = uncompacted_conversation[:force_cut]
+            recent_untouched = [dict(m) for m in uncompacted_conversation[force_cut:]]
+            logger.warning(
+                f"[Compaction Plan]: Trigger hit but active window consumed entire "
+                f"conversation. Forcing cut at index {force_cut} "
+                f"({len(overflow_delta)} overflow / {len(recent_untouched)} active)."
+            )
 
         if overflow_delta:
             compact_backend, compact_model, url_override = resolve_compact_target(chat_backend, chat_model)
