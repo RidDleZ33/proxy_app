@@ -1,6 +1,6 @@
 """
 app.py - Dynamic Multi-Pass Context Compaction Proxy
-Version: v2.4.4-universal
+Version: v2.4.5-universal
 """
 
 import hashlib
@@ -13,7 +13,7 @@ import uuid
 from flask import Flask, jsonify, request, Response
 import requests
 
-__VERSION__ = "v2.4.4-universal"
+__VERSION__ = "v2.4.5-universal"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -660,14 +660,18 @@ def run_chunked_compaction(
     chunk_limit_chars,
     url_override=None,
 ):
-    # Size bites for the summarizer's context, not the chat model's.
-    # Leave headroom for the system instruction + existing summary.
-    summarizer_budget_chars = int(SUMMARY_CTX_TOKENS * CHARS_PER_TOKEN * 0.6)
+    # Batch size is derived from the summarizer's context window.
+    # Reserve ~25% for the system instruction + existing summary, and
+    # never exceed the original CHUNK_RATIO-based limit either.
+    reserved_ratio = 0.25
+    usable_summary_tokens = max(512, int(SUMMARY_CTX_TOKENS * (1.0 - reserved_ratio)))
+    summarizer_budget_chars = int(usable_summary_tokens * CHARS_PER_TOKEN)
     effective_chunk_chars = min(chunk_limit_chars, summarizer_budget_chars)
     logger.info(
-        f"[Multi-Pass Compactor]: Digesting {len(overflow_messages)} overflow msgs in "
-        f"~{int(effective_chunk_chars // CHARS_PER_TOKEN)} token bites "
-        f"(summarizer ctx={SUMMARY_CTX_TOKENS}) on {compact_backend}/{compact_model}..."
+        f"[Multi-Pass Compactor]: Digesting {len(overflow_messages)} overflow msgs. "
+        f"Bite size ~{usable_summary_tokens} tokens "
+        f"(from SUMMARY_CTX_TOKENS={SUMMARY_CTX_TOKENS}, reserved {int(reserved_ratio*100)}% "
+        f"for prompt/summary) on {compact_backend}/{compact_model}..."
     )
 
     chunks = []
