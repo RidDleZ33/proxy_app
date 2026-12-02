@@ -1,6 +1,6 @@
 """
 app.py - Dynamic Multi-Pass Context Compaction Proxy
-Version: v2.4.3-universal
+Version: v2.4.4-universal
 """
 
 import hashlib
@@ -13,7 +13,7 @@ import uuid
 from flask import Flask, jsonify, request, Response
 import requests
 
-__VERSION__ = "v2.4.3-universal"
+__VERSION__ = "v2.4.4-universal"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -114,6 +114,9 @@ LLAMASWAP_URL = _strip_slash(os.getenv("LLAMASWAP_URL", "http://arceus:9931/v1")
 SUMMARY_MODEL = (os.getenv("SUMMARY_MODEL", "auto") or "auto").strip()
 SUMMARY_BACKEND = (os.getenv("SUMMARY_BACKEND", "ollama") or "ollama").strip().lower()
 SUMMARY_URL = _strip_slash(os.getenv("SUMMARY_URL", ""))
+# Context window of the summarizer model. Compact bites are sized against this,
+# not the main chat model's window. Default is conservative for 7B/3B models.
+SUMMARY_CTX_TOKENS = _env_int("SUMMARY_CTX_TOKENS", 8192)
 
 COMPACT_TIMEOUT = _env_int("COMPACT_TIMEOUT", 900)
 SUMMARY_KEEP_ALIVE = os.getenv("SUMMARY_KEEP_ALIVE", "0").strip()
@@ -146,7 +149,7 @@ logger.info(f"=== STARTING CONTEXT PROXY SERVER {__VERSION__} ON PORT {PROXY_POR
 logger.info(
     f"[Config]: llamaswap={LLAMASWAP_URL} ollama={OLLAMA_URL} "
     f"summary_model={SUMMARY_MODEL or 'auto'} summary_backend={SUMMARY_BACKEND} "
-    f"keep_alive={SUMMARY_KEEP_ALIVE} compact_timeout={COMPACT_TIMEOUT} "
+    f"summary_ctx={SUMMARY_CTX_TOKENS} keep_alive={SUMMARY_KEEP_ALIVE} compact_timeout={COMPACT_TIMEOUT} "
     f"cache_db={CACHE_DB} inject_directive={INJECT_SYSTEM_DIRECTIVE} "
     f"tool_mutations={TOOL_OUTPUT_MUTATIONS}"
 )
@@ -508,8 +511,13 @@ def run_anchored_compaction(
     for m in new_messages_to_compact:
         role = m.get("role", "user")
         content = strip_think_tags(str(m.get("content", "")))
-        if role == "tool" and len(content) > 2000:
-            content = content[:2000] + "\n...[tool output truncated for compaction pass]..."
+        # Hard cap so a single tool dump cannot blow the summarizer context
+        # even if the outer chunk estimate was optimistic.
+        max_tool_in_compact = 1500
+        if role == "tool" and len(content) > max_tool_in_compact:
+            content = content[:max_tool_in_compact] + "\n...[tool output truncated for compaction pass]..."
+        elif len(content) > 8000:
+            content = content[:8000] + "\n...[message truncated for compaction pass]..."
         user_payload_text += f"[{role.upper()}]: {content}\n"
 
     keep_alive = _keep_alive_for_pass(is_last_pass)
@@ -652,9 +660,14 @@ def run_chunked_compaction(
     chunk_limit_chars,
     url_override=None,
 ):
+    # Size bites for the summarizer's context, not the chat model's.
+    # Leave headroom for the system instruction + existing summary.
+    summarizer_budget_chars = int(SUMMARY_CTX_TOKENS * CHARS_PER_TOKEN * 0.6)
+    effective_chunk_chars = min(chunk_limit_chars, summarizer_budget_chars)
     logger.info(
         f"[Multi-Pass Compactor]: Digesting {len(overflow_messages)} overflow msgs in "
-        f"~{int(chunk_limit_chars // CHARS_PER_TOKEN)} token bites on {compact_backend}/{compact_model}..."
+        f"~{int(effective_chunk_chars // CHARS_PER_TOKEN)} token bites "
+        f"(summarizer ctx={SUMMARY_CTX_TOKENS}) on {compact_backend}/{compact_model}..."
     )
 
     chunks = []
@@ -662,7 +675,7 @@ def run_chunked_compaction(
     current_chars = 0
     for msg in overflow_messages:
         msg_len = estimate_length(msg)
-        if current_chars + msg_len > chunk_limit_chars and current_chunk:
+        if current_chars + msg_len > effective_chunk_chars and current_chunk:
             chunks.append(current_chunk)
             current_chunk = []
             current_chars = 0
