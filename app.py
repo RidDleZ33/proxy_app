@@ -1,6 +1,6 @@
 """
 app.py - Dynamic Multi-Pass Context Compaction Proxy
-Version: v2.4.2-universal
+Version: v2.4.3-universal
 """
 
 import hashlib
@@ -13,7 +13,7 @@ import uuid
 from flask import Flask, jsonify, request, Response
 import requests
 
-__VERSION__ = "v2.4.2-universal"
+__VERSION__ = "v2.4.3-universal"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -699,19 +699,36 @@ def run_chunked_compaction(
 
 
 def snap_active_index(messages, active_idx):
-    """Cut on a user turn or a complete tool round — never between a call and its results."""
+    """
+    Prefer a cut on a user turn.
+    Never cut between an assistant tool_calls message and its role=tool results.
+    If the only user turn is at the very start and using it would leave no overflow,
+    fall back to a safe boundary inside the tool-call chain.
+    """
     if active_idx <= 0 or active_idx >= len(messages):
         return active_idx
-    i = active_idx
-    if messages[i].get("role") == "tool":
-        while i > 0 and messages[i].get("role") == "tool":
-            i -= 1
-    if messages[i].get("role") != "user":
-        j = i
-        while j > 0 and messages[j].get("role") != "user":
-            j -= 1
-        if messages[j].get("role") == "user":
-            i = j
+
+    def safe_tool_boundary(idx):
+        """Move left off any tool results so we don't split a call from its outputs."""
+        i = idx
+        if i < len(messages) and messages[i].get("role") == "tool":
+            while i > 0 and messages[i].get("role") == "tool":
+                i -= 1
+        return i
+
+    i = safe_tool_boundary(active_idx)
+
+    # Prefer the nearest user turn at or before i.
+    j = i
+    while j > 0 and messages[j].get("role") != "user":
+        j -= 1
+    if messages[j].get("role") == "user" and j > 0:
+        # User turn exists and is not the absolute first message.
+        return j
+
+    # Only a user message at index 0 (or none). Using it would make overflow empty.
+    # Fall back to the safe tool boundary we already computed so a long tool chain
+    # can still be compacted.
     return max(i, 0)
 
 
