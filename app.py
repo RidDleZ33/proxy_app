@@ -4,16 +4,18 @@ Version: v2.4.5-universal
 """
 
 import hashlib
+import json
 import logging
 import os
 import re
 import sys
 import sqlite3
 import uuid
+from datetime import datetime, timezone
 from flask import Flask, jsonify, request, Response
 import requests
 
-__VERSION__ = "v2.4.5-universal"
+__VERSION__ = "v2.5.0-experimental-pins"
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -135,6 +137,12 @@ TOOL_OUTPUT_MUTATIONS = _env_tool_mutation_mode("TOOL_OUTPUT_MUTATIONS", "compac
 INJECT_SYSTEM_DIRECTIVE = _env_bool("INJECT_SYSTEM_DIRECTIVE", False)
 SYSTEM_DIRECTIVE = os.getenv("SYSTEM_DIRECTIVE", "").strip()
 
+# Experimental: model-emitted bookmarks / pins
+PINS_ENABLED = _env_bool("PINS_ENABLED", True)
+PINS_RATIO = _env_float("PINS_RATIO", 0.05)
+MAX_PIN_CHARS = _env_int("MAX_PIN_CHARS", 4000)
+INJECT_BOOKMARK_DIRECTIVE = _env_bool("INJECT_BOOKMARK_DIRECTIVE", True)
+
 DEFAULT_SYSTEM_DIRECTIVE = (
     "\n\n---\n"
     "[SYSTEM DIRECTIVE: ACTIVE EXECUTION RULES & CONSTRAINTS]\n"
@@ -151,7 +159,7 @@ logger.info(
     f"summary_model={SUMMARY_MODEL or 'auto'} summary_backend={SUMMARY_BACKEND} "
     f"summary_ctx={SUMMARY_CTX_TOKENS} keep_alive={SUMMARY_KEEP_ALIVE} compact_timeout={COMPACT_TIMEOUT} "
     f"cache_db={CACHE_DB} inject_directive={INJECT_SYSTEM_DIRECTIVE} "
-    f"tool_mutations={TOOL_OUTPUT_MUTATIONS}"
+    f"pins_enabled={PINS_ENABLED} tool_mutations={TOOL_OUTPUT_MUTATIONS}"
 )
 
 app = Flask(__name__)
@@ -173,9 +181,15 @@ def _ensure_cache_table():
                 root_hash TEXT PRIMARY KEY,
                 summary TEXT,
                 last_anchor TEXT,
+                pins TEXT,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # Migration for existing DBs created before pins column
+        try:
+            conn.execute("ALTER TABLE chat_cache ADD COLUMN pins TEXT")
+        except sqlite3.OperationalError:
+            pass  # column already exists
         conn.commit()
     finally:
         conn.close()
@@ -188,25 +202,35 @@ def get_or_create_chat_state(root_hash):
     conn = _get_db_connection()
     try:
         cursor = conn.execute(
-            "SELECT summary, last_anchor FROM chat_cache WHERE root_hash = ?",
+            "SELECT summary, last_anchor, pins FROM chat_cache WHERE root_hash = ?",
             (root_hash,),
         )
         row = cursor.fetchone()
         if row:
-            return {"summary": row[0] or "", "last_anchor": row[1]}
-        return {"summary": "", "last_anchor": None}
+            pins_raw = row[2] or "[]"
+            try:
+                pins = json.loads(pins_raw) if pins_raw else []
+                if not isinstance(pins, list):
+                    pins = []
+            except (json.JSONDecodeError, TypeError):
+                pins = []
+            return {"summary": row[0] or "", "last_anchor": row[1], "pins": pins}
+        return {"summary": "", "last_anchor": None, "pins": []}
     finally:
         conn.close()
 
 
-def update_chat_state(root_hash, summary, last_anchor):
-    """Single IMMEDIATE transaction so two in-flight turns cannot split summary vs anchor."""
+def update_chat_state(root_hash, summary, last_anchor, pins=None):
+    """Single IMMEDIATE transaction so two in-flight turns cannot split summary vs anchor vs pins."""
+    if pins is None:
+        pins = []
+    pins_json = json.dumps(pins, ensure_ascii=False)
     conn = _get_db_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
         conn.execute(
-            "INSERT OR REPLACE INTO chat_cache (root_hash, summary, last_anchor, updated_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)",
-            (root_hash, summary, last_anchor),
+            "INSERT OR REPLACE INTO chat_cache (root_hash, summary, last_anchor, pins, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
+            (root_hash, summary, last_anchor, pins_json),
         )
         conn.execute(
             """
@@ -235,6 +259,132 @@ HEADER_ACTIVE = (
     "\n\n--- [SYSTEM NOTICE: ACTIVE WORKING CONTEXT] ---\n"
     "The following recent context is 100% untouched and contains all active reasoning logs, tool calls, and environment outputs:\n"
 )
+
+HEADER_PINS = (
+    "\n\n--- [SYSTEM NOTICE: PINNED BOOKMARKS] ---\n"
+    "The following excerpts were explicitly bookmarked by the assistant for high-fidelity preservation. "
+    "They survive context compaction and should be treated as authoritative.\n"
+    "To add a pin emit: <bookmark id=\"short-name\">exact text or code</bookmark>\n"
+    "To remove a pin emit: <unpin id=\"short-name\"/>\n\n"
+)
+
+BOOKMARK_DIRECTIVE = (
+    "\n\n---\n"
+    "[SYSTEM DIRECTIVE: BOOKMARK / PIN CAPABILITY]\n"
+    "You may preserve critical excerpts at full fidelity across context compaction by emitting markers:\n"
+    "  <bookmark id=\"short-stable-name\">exact text, code, error, schema, or decision to keep</bookmark>\n"
+    "  <unpin id=\"short-stable-name\"/>\n"
+    "Pins are stored separately from the summary and are always re-injected. Use them for things you know you will need later (API shapes, confirmed constraints, key file contents, ruling-out decisions). Do not over-pin.\n"
+)
+
+# Regexes for model-emitted markers
+_BOOKMARK_RE = re.compile(
+    r"<bookmark(?:\s+id=[\"']([^\"']+)[\"'])?\s*>(.*?)</bookmark>",
+    re.DOTALL | re.IGNORECASE,
+)
+_UNPIN_RE = re.compile(
+    r"<unpin(?:\s+id=[\"']([^\"']+)[\"'])?\s*/?>",
+    re.IGNORECASE,
+)
+
+
+def _pin_id_from_content(content):
+    return hashlib.md5(content.encode("utf-8")).hexdigest()[:8]
+
+
+def extract_and_apply_markers(messages, existing_pins):
+    """
+    Scan assistant messages for <bookmark> and <unpin> markers.
+    Returns (updated_pins, markers_found).
+    Markers are left in the messages; caller decides whether to strip them.
+    """
+    if not PINS_ENABLED:
+        return existing_pins, False
+
+    pins = list(existing_pins or [])
+    pins_by_id = {p.get("id"): p for p in pins if isinstance(p, dict) and p.get("id")}
+    found = False
+    now = datetime.now(timezone.utc).isoformat()
+
+    for msg in messages or []:
+        if msg.get("role") != "assistant":
+            continue
+        content = str(msg.get("content") or "")
+        if not content:
+            continue
+
+        # Unpins first
+        for m in _UNPIN_RE.finditer(content):
+            pin_id = (m.group(1) or "").strip()
+            if pin_id and pin_id in pins_by_id:
+                del pins_by_id[pin_id]
+                found = True
+
+        # Bookmarks
+        for m in _BOOKMARK_RE.finditer(content):
+            pin_id = (m.group(1) or "").strip()
+            pin_content = (m.group(2) or "").strip()
+            if not pin_content:
+                continue
+            if len(pin_content) > MAX_PIN_CHARS:
+                pin_content = pin_content[:MAX_PIN_CHARS] + "\n...[pin truncated]"
+                logger.warning(f"[Pins]: bookmark truncated to {MAX_PIN_CHARS} chars")
+            if not pin_id:
+                pin_id = _pin_id_from_content(pin_content)
+            pins_by_id[pin_id] = {
+                "id": pin_id,
+                "content": pin_content,
+                "created": now,
+                "source_hash": hashlib.md5(
+                    f"{msg.get('role','')}:{content}".encode("utf-8")
+                ).hexdigest()[:12],
+            }
+            found = True
+
+    updated = list(pins_by_id.values())
+    # Stable order: by created then id
+    updated.sort(key=lambda p: (p.get("created") or "", p.get("id") or ""))
+    return updated, found
+
+
+def format_pins(pins, budget_chars):
+    """Render pins for injection, respecting a character budget. Drops oldest if over."""
+    if not pins:
+        return ""
+    lines = []
+    total = 0
+    kept = []
+    # Prefer newer pins when over budget (reverse chronological)
+    for pin in reversed(pins):
+        block = f"### pin:{pin.get('id', '?')}\n{pin.get('content', '')}\n"
+        if total + len(block) > budget_chars and kept:
+            break
+        kept.append(pin)
+        total += len(block)
+    kept.reverse()  # restore chronological
+    for pin in kept:
+        lines.append(f"### pin:{pin.get('id', '?')}\n{pin.get('content', '')}")
+    if len(kept) < len(pins):
+        lines.append(f"\n...[{len(pins) - len(kept)} older pin(s) omitted for budget]...")
+    return "\n\n".join(lines)
+
+
+def strip_markers_from_messages(messages):
+    """Remove bookmark/unpin tags from assistant content so they are not shown to the user (optional)."""
+    if not PINS_ENABLED:
+        return messages
+    out = []
+    for m in messages or []:
+        msg = dict(m)
+        if msg.get("role") == "assistant":
+            content = str(msg.get("content") or "")
+            content = _BOOKMARK_RE.sub("", content)
+            content = _UNPIN_RE.sub("", content)
+            # collapse leftover blank lines a bit
+            content = re.sub(r"\n{3,}", "\n\n", content).strip()
+            msg["content"] = content
+        out.append(msg)
+    return out
 
 
 def backend_from_path(path):
@@ -480,6 +630,7 @@ def run_anchored_compaction(
     summary_budget_chars,
     is_last_pass=True,
     url_override=None,
+    pins=None,
 ):
     target_tokens = max(500, int(abs(summary_budget_chars) // CHARS_PER_TOKEN))
     logger.info(
@@ -503,10 +654,21 @@ def run_anchored_compaction(
         "### 5. CURRENT PENDING TASK STATE\n"
         "- What was the exact task in progress immediately prior to the recent context window?\n\n"
     )
+    if pins:
+        system_instruction += (
+            "\nNOTE: The agent has explicitly bookmarked some excerpts as pins. "
+            "These are preserved at full fidelity outside this summary. "
+            "Do not re-summarize pin content; you may reference pin ids if relevant. "
+            "You may also emit <bookmark> or <unpin> markers in your output if you "
+            "want the proxy to add or remove pins.\n"
+        )
 
     user_payload_text = ""
     if existing_summary:
         user_payload_text += f"=== EXISTING SUMMARY STATE ===\n{existing_summary}\n\n"
+    if pins:
+        pin_ids = ", ".join(p.get("id", "?") for p in pins[:20])
+        user_payload_text += f"=== EXISTING PINS (ids only; full text is preserved separately) ===\n{pin_ids}\n\n"
     user_payload_text += "=== NEW CONVERSATION DELTA TO MERGE ===\n"
     for m in new_messages_to_compact:
         role = m.get("role", "user")
@@ -659,6 +821,7 @@ def run_chunked_compaction(
     summary_budget_chars,
     chunk_limit_chars,
     url_override=None,
+    pins=None,
 ):
     # Batch size is derived from the summarizer's context window.
     # Reserve ~25% for the system instruction + existing summary, and
@@ -700,6 +863,7 @@ def run_chunked_compaction(
             summary_budget_chars,
             is_last_pass=is_last,
             url_override=url_override,
+            pins=pins,
         )
         if not ok:
             if UNLOAD_SUMMARY_AFTER_COMPACT or normalize_keep_alive(SUMMARY_KEEP_ALIVE) in ("0", "0s", "0m"):
@@ -762,6 +926,7 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     chat_state = get_or_create_chat_state(root_key)
     latest_summary = chat_state["summary"]
     last_compacted_hash = chat_state["last_anchor"]
+    latest_pins = chat_state.get("pins") or []
 
     logger.info(
         f"[Chat Thread]: req={req_id} key={root_key[:16]}... backend={chat_backend} "
@@ -774,6 +939,13 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     if TOOL_OUTPUT_MUTATIONS == "always":
         messages = sanitize_tool_outputs(messages, TOOL_TRUNCATE_LIMIT)
         messages = deduplicate_tool_outputs(messages)
+
+    # Extract bookmarks / unpins from assistant messages (experimental)
+    pins_changed = False
+    if PINS_ENABLED:
+        latest_pins, pins_changed = extract_and_apply_markers(messages, latest_pins)
+        if pins_changed:
+            logger.info(f"[Pins]: updated pin set ({len(latest_pins)} pins)")
 
     system_msgs = [m for m in messages if m.get("role") == "system"]
     conversation = [m for m in messages if m.get("role") != "system"]
@@ -797,9 +969,10 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
             )
 
     summary_len = len(latest_summary)
+    pins_len = len(format_pins(latest_pins, 10**9)) if latest_pins else 0
     uncompacted_chars = sum(estimate_length(m) for m in uncompacted_conversation)
     system_chars = sum(estimate_length(m) for m in system_msgs)
-    effective_total_chars = summary_len + uncompacted_chars + system_chars
+    effective_total_chars = summary_len + pins_len + uncompacted_chars + system_chars
     effective_tokens = int(effective_total_chars / CHARS_PER_TOKEN)
 
     logger.info(
@@ -875,11 +1048,16 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
                     SUMMARY_BUDGET_CHARS,
                     CHUNK_LIMIT_CHARS,
                     url_override=url_override,
+                    pins=latest_pins,
                 )
             if ok:
+                # Allow the summarizer to emit bookmark/unpin markers too
+                if PINS_ENABLED and updated_summary:
+                    fake_msg = {"role": "assistant", "content": updated_summary}
+                    latest_pins, _ = extract_and_apply_markers([fake_msg], latest_pins)
                 new_anchor_hash = get_message_hash(overflow_delta[-1])
                 logger.info(f"[Anchor Update]: Set anchor to last overflow msg ({new_anchor_hash[:8]}...)")
-                update_chat_state(root_key, updated_summary, new_anchor_hash)
+                update_chat_state(root_key, updated_summary, new_anchor_hash, latest_pins)
                 latest_summary = updated_summary
                 if TOOL_OUTPUT_MUTATIONS == "compact_only":
                     recent_untouched = sanitize_tool_outputs(recent_untouched, TOOL_TRUNCATE_LIMIT)
@@ -898,10 +1076,29 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     else:
         logger.info("[Context Audit]: Effective footprint within safe boundaries. Bypassing compaction.")
 
+    # Persist pin changes even when no compaction ran
+    if PINS_ENABLED and pins_changed:
+        update_chat_state(root_key, latest_summary, last_compacted_hash, latest_pins)
+        logger.info("[Pins]: persisted pin update without compaction.")
+
     sys_content = system_msgs[0].get("content", "") if system_msgs else "You are a helpful AI assistant."
     structured_system_prompt = sys_content
     if latest_summary:
         structured_system_prompt += f"{HEADER_SUMMARY}{latest_summary}\n"
+
+    # Inject pins (after summary, before directive)
+    if PINS_ENABLED and latest_pins:
+        pin_budget = max(500, int(num_ctx * CHARS_PER_TOKEN * PINS_RATIO))
+        pin_text = format_pins(latest_pins, pin_budget)
+        if pin_text:
+            structured_system_prompt += f"{HEADER_PINS}{pin_text}\n"
+            logger.info(f"[Pins]: injected {len(latest_pins)} pin(s) (~{len(pin_text)} chars)")
+
+    if INJECT_BOOKMARK_DIRECTIVE and PINS_ENABLED:
+        marker = "[SYSTEM DIRECTIVE: BOOKMARK / PIN CAPABILITY]"
+        if marker not in structured_system_prompt:
+            structured_system_prompt += BOOKMARK_DIRECTIVE
+            logger.info("[Pins]: appended bookmark capability directive.")
 
     if INJECT_SYSTEM_DIRECTIVE:
         directive = SYSTEM_DIRECTIVE or DEFAULT_SYSTEM_DIRECTIVE
@@ -932,6 +1129,8 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
             recent_untouched.insert(0, fallback_user)
 
     final_payload = [{"role": "system", "content": structured_system_prompt}] + recent_untouched
+    if PINS_ENABLED:
+        final_payload = strip_markers_from_messages(final_payload)
     final_payload = strip_internal_fields(final_payload)
     final_chars = sum(estimate_length(m) for m in final_payload)
     logger.info(
@@ -1017,6 +1216,8 @@ def get_version():
         "keep_alive": SUMMARY_KEEP_ALIVE,
         "cache_db": CACHE_DB,
         "inject_directive": INJECT_SYSTEM_DIRECTIVE,
+        "pins_enabled": PINS_ENABLED,
+        "pins_ratio": PINS_RATIO,
         "chars_per_token": CHARS_PER_TOKEN,
         "tool_output_mutations": TOOL_OUTPUT_MUTATIONS,
         "tool_truncate_ratio": TOOL_TRUNCATE_RATIO,

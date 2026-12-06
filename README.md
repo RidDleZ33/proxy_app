@@ -4,7 +4,9 @@ Dynamic multi-pass context compaction proxy for long coding-agent sessions.
 
 It sits in front of an OpenAI-compatible backend (llama-swap, llama.cpp server, vLLM, …) and/or native Ollama. On each chat request it measures the effective payload, and when that payload crosses a configurable fraction of the model context window it folds older turns into a structured persistent summary. Recent turns stay verbatim.
 
-**Current version:** `v2.4.2-universal` (`__VERSION__` in `app.py`)
+**Current version:** `v2.5.0-experimental-pins` (`__VERSION__` in `app.py`)
+
+**Branch:** `experimental/pins-bookmarks` — experimental model-emitted bookmarks / pins.
 
 ---
 
@@ -41,7 +43,70 @@ Routing is by **the URL the client used**, not by model name:
 | `/v1/chat/completions`, `/v1/transform`, any other `/v1/*` | `LLAMASWAP_URL` |
 | `/api/chat`, `/api/generate`, any other `/api/*` | `OLLAMA_URL` |
 
-`backend_from_path()` encodes that rule. `/v1/transform` is treated as llama-swap and returns compacted messages *without* forwarding (Open WebUI filter inlet).
+`backend_from_path()` encodes that rule. `/v1/transform` is treated as llama-swap and returns compacted messages *without* forwarding (Open WebUI filter).
+
+---
+
+## Open WebUI filter
+
+The repo includes `openwebui_filter.py` — an Open WebUI Filter that resolves the real base model + `num_ctx` from the workspace DB and posts the messages to this proxy’s `/v1/transform` endpoint.
+
+**Important:** Open WebUI’s `inlet` hook runs only once per user turn. Tool-result continuations never hit it. The `request` hook runs before every model call, including after tool results are appended. The filter therefore defaults to `request`.
+
+### Valves (gear button)
+
+| Valve | Default | Purpose |
+|---|---|---|
+| `PROXY_URL` | `http://arceus:11435/v1/transform` | Compaction endpoint |
+| `TIMEOUT_SECS` | `300` | HTTP timeout for the transform call |
+| `DEFAULT_NUM_CTX` | `32768` | Fallback context size if the model DB has none |
+| `COMPACT_MODE` | `request` | `request` = every model call (including tool loops). `inlet` = once per user turn only. |
+
+Drop the file into Open WebUI’s Functions, set the valves, and attach it to the models you want compacted. With the default `request` mode you should see the proxy’s `[Context Audit]` / float-trigger logs during long tool chains, not only when you type a new message.
+
+---
+
+## Experimental: model-emitted bookmarks / pins
+
+*(branch `experimental/pins-bookmarks`)*
+
+The assistant can explicitly preserve high-fidelity excerpts that survive compaction. This is useful for API schemas, confirmed constraints, key error text, ruling-out decisions, etc.
+
+### Markers
+
+```text
+<bookmark id="short-name">exact text or code to keep</bookmark>
+<unpin id="short-name"/>
+```
+
+- `id` is optional; if omitted the proxy derives a short content hash.
+- Markers are extracted from assistant messages (and from summarizer output).
+- They are stripped from the forwarded payload so the end user does not see the raw tags.
+- Pins are stored as a JSON array in the same SQLite row as the summary.
+
+### Injection
+
+After the original system prompt and the persistent summary, the proxy injects:
+
+```text
+--- [SYSTEM NOTICE: PINNED BOOKMARKS] ---
+### pin:short-name
+exact content...
+```
+
+A short capability directive is also appended (controlled by `INJECT_BOOKMARK_DIRECTIVE`) so the model always knows the syntax.
+
+### Budget
+
+- `PINS_RATIO` — fraction of the context window reserved for the pin section.
+- `MAX_PIN_CHARS` — hard cap per individual pin.
+- When over budget the oldest pins are dropped first.
+
+### Configuration
+
+See section 7 in `.env.example`. Defaults: enabled, 5% ratio, 4000-char pin cap, directive injected.
+
+Pins are included in the effective payload size used for the trigger check, so a large pin set can cause compaction to fire earlier.
 
 ---
 
@@ -50,19 +115,22 @@ Routing is by **the URL the client used**, not by model name:
 Implemented in `process_and_tier_messages()`.
 
 1. **Thread key.** Prefer `chat_id` / `conversation_id` / `session_id` on the body or `body.metadata`. Otherwise hash the first non-empty user message. That key is the SQLite primary key.
-2. **Load state.** `summary` + `last_anchor` for that key, or empty.
+2. **Load state.** `summary` + `last_anchor` + `pins` for that key, or empty.
 3. **Thresholds.** From `num_ctx` on the body (`num_ctx`, `options.num_ctx`, or Open WebUI `params` / `model_info` scrape). Fallback: `DEFAULT_MODEL_CTX_TOKENS`. All budgets are `num_ctx * CHARS_PER_TOKEN * ratio`.
 4. **Stable hashes.** Each message gets `_proxy_hash` from original `role` + `content` + `tool_call_id`/`name`/`tool_calls` *before* any rewrite. Anchors stay valid across truncate/banner edits. The field is stripped before the payload is forwarded.
 5. **Tool mutations (mode-dependent).** See [Tool output mutations](#tool-output-mutations).
 6. **Delta slice.** If `last_anchor` matches a hash in the current conversation, everything up to and including that message is treated as already summarized. Only the tail is “uncompacted.” If the anchor is missing, the whole conversation is uncompacted and a warning is logged; the previous summary is still used.
-7. **Trigger math.** `effective = len(summary) + chars(uncompacted) + chars(system)`. Compared against `TRIGGER_RATIO * num_ctx * CHARS_PER_TOKEN`. This is a character heuristic, not a real tokenizer, and is **not** sent to the backend as tokenizer config.
+7. **Trigger math.** `effective = len(summary) + len(pins) + chars(uncompacted) + chars(system)`. Compared against `TRIGGER_RATIO * num_ctx * CHARS_PER_TOKEN`. This is a character heuristic, not a real tokenizer, and is **not** sent to the backend as tokenizer config.
 8. **On trigger.** Walk backward through the uncompacted tail until `ACTIVE_RATIO` of the window is reserved. `snap_active_index()` then moves the cut to a user turn (never between an assistant `tool_calls` message and its `role=tool` results). The prefix of that tail is overflow; the suffix stays verbatim.
 9. **Multi-pass compact.** Overflow is split into bites of `CHUNK_RATIO` and each bite is merged into the running summary by `SUMMARY_MODEL` (see [Summarizer](#summarizer)). On success the new summary and the hash of the last *original* overflow message are written in one `BEGIN IMMEDIATE` transaction. On failure the previous anchor is left in place and the full uncompacted tail is forwarded so history is not dropped.
 10. **Rebuild.**
     - System message = original system (or a generic default) + `HEADER_SUMMARY` + summary.
+    - Optional pin section (`HEADER_PINS` + formatted pins) when pins exist.
+    - Optional bookmark capability directive when `INJECT_BOOKMARK_DIRECTIVE=true`.
     - Optional `SYSTEM_DIRECTIVE` appended to that same system message when `INJECT_SYSTEM_DIRECTIVE=true`.
     - First active message gets `HEADER_ACTIVE` prepended if a summary exists and the banner is not already there.
     - If the active window has no non-empty user message, the last user message in the original conversation is prepended (Ollama/llama.cpp reject a prompt with no user turn).
+    - Bookmark/unpin markers are stripped from assistant content in the final payload.
 11. **Forward.** `/v1/chat/completions` and `/api/*` stream the upstream response. `/v1/transform` returns `{"messages": [...]}` only.
 
 Passthrough routes (`/v1/<path>`, `/api/<path>`) do not compact. Use them for `/v1/models`, `/api/tags`, embeddings, etc.
