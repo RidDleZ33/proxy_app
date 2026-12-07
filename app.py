@@ -657,10 +657,9 @@ def run_anchored_compaction(
     if pins:
         system_instruction += (
             "\nNOTE: The agent has explicitly bookmarked some excerpts as pins. "
-            "These are preserved at full fidelity outside this summary. "
+            "These are preserved at full fidelity outside this summary and are controlled only by the working model. "
             "Do not re-summarize pin content; you may reference pin ids if relevant. "
-            "You may also emit <bookmark> or <unpin> markers in your output if you "
-            "want the proxy to add or remove pins.\n"
+            "Do not emit <bookmark> or <unpin> markers.\n"
         )
 
     user_payload_text = ""
@@ -1051,10 +1050,6 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
                     pins=latest_pins,
                 )
             if ok:
-                # Allow the summarizer to emit bookmark/unpin markers too
-                if PINS_ENABLED and updated_summary:
-                    fake_msg = {"role": "assistant", "content": updated_summary}
-                    latest_pins, _ = extract_and_apply_markers([fake_msg], latest_pins)
                 new_anchor_hash = get_message_hash(overflow_delta[-1])
                 logger.info(f"[Anchor Update]: Set anchor to last overflow msg ({new_anchor_hash[:8]}...)")
                 update_chat_state(root_key, updated_summary, new_anchor_hash, latest_pins)

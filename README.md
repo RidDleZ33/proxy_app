@@ -80,7 +80,7 @@ The assistant can explicitly preserve high-fidelity excerpts that survive compac
 ```
 
 - `id` is optional; if omitted the proxy derives a short content hash.
-- Markers are extracted from assistant messages (and from summarizer output).
+- Markers are extracted only from assistant messages in the live conversation (the working model). The summarizer cannot pin or unpin.
 - They are stripped from the forwarded payload so the end user does not see the raw tags.
 - Pins are stored as a JSON array in the same SQLite row as the summary.
 
