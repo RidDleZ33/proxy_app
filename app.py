@@ -851,37 +851,39 @@ def run_chunked_compaction(
         chunks.append(current_chunk)
 
     num_chunks = len(chunks)
-    # Intermediate passes use a reduced target so we don't apply the full
-    # SUMMARY_RATIO budget to every chunk (which would effectively multiply
-    # the budget by the number of passes). Only the final pass targets the
-    # full persistent summary size. Also cap intermediates so the running
-    # summary stays small enough to fit in the summarizer context next time.
-    intermediate_budget = summary_budget_chars
-    if num_chunks > 1:
-        divided = max(1500, summary_budget_chars // num_chunks)
-        # ~20% of summarizer window for the running summary itself
-        summarizer_summary_cap = int(SUMMARY_CTX_TOKENS * 0.20 * CHARS_PER_TOKEN)
-        intermediate_budget = min(divided, summarizer_summary_cap)
-        logger.info(
-            f"[Multi-Pass Compactor]: {num_chunks} chunks. "
-            f"Intermediate target ~{intermediate_budget // CHARS_PER_TOKEN} tokens, "
-            f"final target ~{summary_budget_chars // CHARS_PER_TOKEN} tokens."
-        )
+    # Progressive: each pass receives the previous summary and emits a
+    # replacement. Output target stays the full SUMMARY_RATIO budget on
+    # every pass (final stored summary is still ~summary_budget_chars).
+    # We only cap the *input* existing summary so it fits in the summarizer
+    # reserved headroom alongside the next chunk.
+    max_existing_for_summarizer = int(SUMMARY_CTX_TOKENS * 0.20 * CHARS_PER_TOKEN)
+    logger.info(
+        f"[Multi-Pass Compactor]: {num_chunks} chunks. "
+        f"Each pass targets full ~{summary_budget_chars // CHARS_PER_TOKEN} tokens. "
+        f"Existing summary capped at ~{max_existing_for_summarizer // CHARS_PER_TOKEN} tokens "
+        f"for summarizer fit."
+    )
 
     summary = existing_summary
     for index, chunk in enumerate(chunks, start=1):
         is_last = index == len(chunks)
-        pass_budget = summary_budget_chars if is_last else intermediate_budget
+        # Cap input summary so previous + next chunk fits in SUMMARY_CTX_TOKENS
+        if summary and len(summary) > max_existing_for_summarizer:
+            logger.info(
+                f"[Multi-Pass Compactor]: Truncating existing summary "
+                f"{len(summary)} -> {max_existing_for_summarizer} chars for summarizer fit."
+            )
+            summary = summary[:max_existing_for_summarizer] + "\n...[summary truncated to fit summarizer context]..."
         logger.info(
             f"[Multi-Pass Compactor]: Pass {index}/{num_chunks} "
-            f"({len(chunk)} msgs, budget ~{pass_budget // CHARS_PER_TOKEN} tokens)..."
+            f"({len(chunk)} msgs, budget ~{summary_budget_chars // CHARS_PER_TOKEN} tokens)..."
         )
         summary, ok = run_anchored_compaction(
             summary,
             chunk,
             compact_model,
             compact_backend,
-            pass_budget,
+            summary_budget_chars,
             is_last_pass=is_last,
             url_override=url_override,
             pins=pins,
