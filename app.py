@@ -96,13 +96,56 @@ def _strip_slash(url):
     return (url or "").rstrip("/")
 
 
+class MultiLineFormatter(logging.Formatter):
+    """Keep multi-line log records readable by prefixing continuation lines."""
+
+    def format(self, record):
+        # Preserve the original message (including any embedded newlines)
+        formatted = super().format(record)
+        if "\n" not in formatted:
+            return formatted
+        lines = formatted.split("\n")
+        # Derive a stable prefix from the first line (timestamp + level + version + pid)
+        first = lines[0]
+        # Find the end of the common header (up to the last "] " before the message)
+        idx = first.rfind("] ")
+        if idx == -1:
+            prefix = ""
+        else:
+            prefix = first[: idx + 2]
+        cont = " " * max(0, len(prefix) - 2) + "| "
+        out = [lines[0]]
+        for line in lines[1:]:
+            out.append(cont + line)
+        return "\n".join(out)
+
+
+_handler = logging.StreamHandler(sys.stdout)
+_handler.setFormatter(
+    MultiLineFormatter(
+        fmt=f"%(asctime)s [%(levelname)s] [{__VERSION__}] [%(process)d] %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+)
 logging.basicConfig(
     level=logging.INFO,
-    format=f"%(asctime)s [%(levelname)s] [{__VERSION__}] [%(process)d] %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
+    handlers=[_handler],
     force=True,
 )
 logger = logging.getLogger("proxy_compactor")
+
+def _log_block(level, title, text, max_chars=1200):
+    """Log a potentially multi-line block in a readable way (truncated)."""
+    if not text:
+        logger.log(level, f"{title}: (empty)")
+        return
+    text = str(text)
+    if len(text) > max_chars:
+        text = text[:max_chars] + f"\n...[truncated, {len(text)} chars total]..."
+    # Ensure we always have real newlines for the formatter to pick up
+    logger.log(level, f"{title}:\n{text}")
+
+
 
 PROXY_HOST = os.getenv("PROXY_HOST", "0.0.0.0")
 PROXY_PORT = _env_int("PROXY_PORT", 11435)
@@ -715,15 +758,26 @@ def run_anchored_compaction(
                     return existing_summary, False
                 logger.info("[Compactor Pass via llama-swap]: State updated successfully.")
                 return updated_summary, True
-            body_snip = (res.text or "")[:500]
+            body_snip = (res.text or "")[:2000]
+            pretty = body_snip
+            try:
+                pretty = json.dumps(res.json(), indent=2, ensure_ascii=False)
+                if len(pretty) > 2000:
+                    pretty = pretty[:2000] + "\n...[truncated]..."
+            except Exception:
+                pass
             if res.status_code == 404 or "not found" in body_snip.lower() or "model" in body_snip.lower() and "not" in body_snip.lower():
-                logger.error(
-                    f"[Compactor]: Summary model '{compact_model}' not found on llama-swap "
-                    f"(HTTP {res.status_code}). Compaction skipped; full history forwarded. "
-                    f"Body: {body_snip}"
+                _log_block(
+                    logging.ERROR,
+                    f"[Compactor]: Summary model '{compact_model}' not found on llama-swap (HTTP {res.status_code}). Compaction skipped; full history forwarded.",
+                    pretty,
                 )
             else:
-                logger.error(f"[Compactor Error via llama-swap]: HTTP {res.status_code} - {body_snip}")
+                _log_block(
+                    logging.ERROR,
+                    f"[Compactor Error via llama-swap]: HTTP {res.status_code}",
+                    pretty,
+                )
             return existing_summary, False
 
         base = url_override or OLLAMA_URL
@@ -752,15 +806,26 @@ def run_anchored_compaction(
                 return existing_summary, False
             logger.info("[Compactor Pass via Ollama]: State updated successfully.")
             return updated_summary, True
-        body_snip = (res.text or "")[:500]
+        body_snip = (res.text or "")[:2000]
+        pretty = body_snip
+        try:
+            pretty = json.dumps(res.json(), indent=2, ensure_ascii=False)
+            if len(pretty) > 2000:
+                pretty = pretty[:2000] + "\n...[truncated]..."
+        except Exception:
+            pass
         if res.status_code == 404 or "not found" in body_snip.lower() or "model" in body_snip.lower() and "not" in body_snip.lower():
-            logger.error(
-                f"[Compactor]: Summary model '{compact_model}' not found on Ollama "
-                f"(HTTP {res.status_code}). Compaction skipped; full history forwarded. "
-                f"Body: {body_snip}"
+            _log_block(
+                logging.ERROR,
+                f"[Compactor]: Summary model '{compact_model}' not found on Ollama (HTTP {res.status_code}). Compaction skipped; full history forwarded.",
+                pretty,
             )
         else:
-            logger.error(f"[Compactor Error via Ollama]: HTTP {res.status_code} - {body_snip}")
+            _log_block(
+                logging.ERROR,
+                f"[Compactor Error via Ollama]: HTTP {res.status_code}",
+                pretty,
+            )
         return existing_summary, False
 
     except Exception as e:
@@ -822,61 +887,58 @@ def run_chunked_compaction(
     url_override=None,
     pins=None,
 ):
-    # Batch size is derived from the summarizer's context window.
-    # Reserve ~25% for the system instruction + existing summary, and
-    # never exceed the original CHUNK_RATIO-based limit either.
+    # Bite size is limited by the summarizer context and by CHUNK_RATIO.
+    # The actual bite for each pass is further reduced so the full previous
+    # summary + next delta still fits (see loop below).
     reserved_ratio = 0.25
     usable_summary_tokens = max(512, int(SUMMARY_CTX_TOKENS * (1.0 - reserved_ratio)))
     summarizer_budget_chars = int(usable_summary_tokens * CHARS_PER_TOKEN)
     effective_chunk_chars = min(chunk_limit_chars, summarizer_budget_chars)
     logger.info(
         f"[Multi-Pass Compactor]: Digesting {len(overflow_messages)} overflow msgs. "
-        f"Bite size ~{usable_summary_tokens} tokens "
-        f"(from SUMMARY_CTX_TOKENS={SUMMARY_CTX_TOKENS}, reserved {int(reserved_ratio*100)}% "
-        f"for prompt/summary) on {compact_backend}/{compact_model}..."
+        f"Max bite ~{usable_summary_tokens} tokens "
+        f"(SUMMARY_CTX_TOKENS={SUMMARY_CTX_TOKENS}) on {compact_backend}/{compact_model}..."
     )
 
-    chunks = []
-    current_chunk = []
-    current_chars = 0
-    for msg in overflow_messages:
-        msg_len = estimate_length(msg)
-        if current_chars + msg_len > effective_chunk_chars and current_chunk:
-            chunks.append(current_chunk)
-            current_chunk = []
-            current_chars = 0
-        current_chunk.append(msg)
-        current_chars += msg_len
-    if current_chunk:
-        chunks.append(current_chunk)
-
-    num_chunks = len(chunks)
-    # Progressive: each pass receives the previous summary and emits a
-    # replacement. Output target stays the full SUMMARY_RATIO budget on
-    # every pass (final stored summary is still ~summary_budget_chars).
-    # We only cap the *input* existing summary so it fits in the summarizer
-    # reserved headroom alongside the next chunk.
-    max_existing_for_summarizer = int(SUMMARY_CTX_TOKENS * 0.20 * CHARS_PER_TOKEN)
+    # Progressive: each pass receives the full previous summary and emits a
+    # replacement. We never truncate the running summary. Instead, the next
+    # bite is sized so that (full previous summary + bite + prompt) fits in
+    # SUMMARY_CTX_TOKENS. As the summary grows the bites get smaller.
+    summarizer_total_chars = int(SUMMARY_CTX_TOKENS * CHARS_PER_TOKEN)
+    prompt_overhead_chars = 2000  # system instruction + framing
     logger.info(
-        f"[Multi-Pass Compactor]: {num_chunks} chunks. "
-        f"Each pass targets full ~{summary_budget_chars // CHARS_PER_TOKEN} tokens. "
-        f"Existing summary capped at ~{max_existing_for_summarizer // CHARS_PER_TOKEN} tokens "
-        f"for summarizer fit."
+        f"[Multi-Pass Compactor]: Progressive passes. "
+        f"Each targets full ~{summary_budget_chars // CHARS_PER_TOKEN} tokens. "
+        f"Bite shrinks to keep full previous summary + next delta inside summarizer ctx."
     )
 
     summary = existing_summary
-    for index, chunk in enumerate(chunks, start=1):
-        is_last = index == len(chunks)
-        # Cap input summary so previous + next chunk fits in SUMMARY_CTX_TOKENS
-        if summary and len(summary) > max_existing_for_summarizer:
-            logger.info(
-                f"[Multi-Pass Compactor]: Truncating existing summary "
-                f"{len(summary)} -> {max_existing_for_summarizer} chars for summarizer fit."
-            )
-            summary = summary[:max_existing_for_summarizer] + "\n...[summary truncated to fit summarizer context]..."
+    remaining = list(overflow_messages)
+    pass_index = 0
+    while remaining:
+        pass_index += 1
+        summary_len = len(summary or "")
+        available = summarizer_total_chars - prompt_overhead_chars - summary_len
+        # Still respect the original CHUNK_RATIO / summarizer usable limit
+        available = max(800, min(available, effective_chunk_chars))
+
+        chunk = []
+        used = 0
+        while remaining:
+            msg_len = estimate_length(remaining[0])
+            if chunk and used + msg_len > available:
+                break
+            chunk.append(remaining.pop(0))
+            used += msg_len
+            # Force at least one message even if it alone exceeds available
+            if not remaining or used >= available:
+                break
+
+        is_last = not remaining
         logger.info(
-            f"[Multi-Pass Compactor]: Pass {index}/{num_chunks} "
-            f"({len(chunk)} msgs, budget ~{summary_budget_chars // CHARS_PER_TOKEN} tokens)..."
+            f"[Multi-Pass Compactor]: Pass {pass_index} "
+            f"({len(chunk)} msgs, ~{used} chars, "
+            f"summary_in={summary_len}, budget ~{summary_budget_chars // CHARS_PER_TOKEN} tokens)..."
         )
         summary, ok = run_anchored_compaction(
             summary,
