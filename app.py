@@ -958,8 +958,14 @@ def run_chunked_compaction(
     if UNLOAD_SUMMARY_AFTER_COMPACT or normalize_keep_alive(SUMMARY_KEEP_ALIVE) in ("0", "0s", "0m"):
         unload_summary_model(compact_backend, compact_model, url_override=url_override)
 
+    # Budget is a target for the model, not a hard slice. Never cut the
+    # progressive summary. If the model overshoots, keep the full output
+    # and just warn.
     if summary_budget_chars and summary and len(summary) > summary_budget_chars * 2:
-        summary = summary[:summary_budget_chars] + "\n...[summary truncated to budget]..."
+        logger.warning(
+            f"[Multi-Pass Compactor]: Summary is {len(summary)} chars "
+            f"(target ~{summary_budget_chars}). Keeping full output; no hard cut."
+        )
 
     return summary, True
 
