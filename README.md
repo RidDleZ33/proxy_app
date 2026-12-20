@@ -80,13 +80,13 @@ The assistant can explicitly preserve high-fidelity excerpts that survive compac
 ```
 
 - `id` is optional; if omitted the proxy derives a short content hash.
-- Markers are extracted only from assistant messages in the live conversation (the working model). The summarizer cannot pin or unpin.
-- They are stripped from the forwarded payload so the end user does not see the raw tags.
-- Pins are stored as a JSON array in the same SQLite row as the summary.
+- Markers are extracted only from assistant messages in the **overflow that is being compacted**. The summarizer cannot pin or unpin.
+- Markers are left in the live conversation so the model can see its own bookmarks and unpins. They disappear when that history is compacted.
+- Pins are stored as a JSON array in the same SQLite row as the summary, and are updated only when a compact succeeds.
 
 ### Injection
 
-After the original system prompt and the persistent summary, the proxy injects:
+Pins are injected into the system prompt **only from the set applied at the last compaction**. Between compacts the pin block is frozen, so it does not invalidate the prefix cache.
 
 ```text
 --- [SYSTEM NOTICE: PINNED BOOKMARKS] ---
@@ -94,7 +94,7 @@ After the original system prompt and the persistent summary, the proxy injects:
 exact content...
 ```
 
-A short capability directive is also appended (controlled by `INJECT_BOOKMARK_DIRECTIVE`) so the model always knows the syntax.
+A short capability directive is also appended (controlled by `INJECT_BOOKMARK_DIRECTIVE`) explaining that new bookmarks and unpins take effect at the next compaction. An `<unpin>` the model sees later in the history means that pin will be removed then.
 
 ### Budget
 
@@ -130,7 +130,7 @@ Implemented in `process_and_tier_messages()`.
     - Optional `SYSTEM_DIRECTIVE` appended to that same system message when `INJECT_SYSTEM_DIRECTIVE=true`.
     - First active message gets `HEADER_ACTIVE` prepended if a summary exists and the banner is not already there.
     - If the active window has no non-empty user message, the last user message in the original conversation is prepended (Ollama/llama.cpp reject a prompt with no user turn).
-    - Bookmark/unpin markers are stripped from assistant content in the final payload.
+    - Bookmark/unpin markers are left in the live assistant turns and applied to the pin set only when that history is compacted.
 11. **Forward.** `/v1/chat/completions` and `/api/*` stream the upstream response. `/v1/transform` returns `{"messages": [...]}` only.
 
 Passthrough routes (`/v1/<path>`, `/api/<path>`) do not compact. Use them for `/v1/models`, `/api/tags`, embeddings, etc.
@@ -150,16 +150,16 @@ Those rewrites save tokens. They also change bytes that already sat in the llama
 
 | Value | Forwarded chat payload | Compact / summarizer input |
 |---|---|---|
-| `compact_only` **(default)** | Original tool text on ordinary turns. After a successful compact, truncate+dedupe the **active window only**. | Truncate+dedupe a copy of the overflow before it is sent to the summarizer. |
-| `always` | Truncate+dedupe every request, before the trigger check. | Same (already rewritten). |
+| `always` **(default)** | Truncate+dedupe every request, before the trigger check. Truncation is deterministic (same body + limit → same head/banner/tail), so repeated truncation of the same oversized tool result does not invalidate the llama.cpp prefix cache. | Same (already rewritten). |
+| `compact_only` | Original tool text on ordinary turns. After a successful compact, truncate+dedupe the **active window only**. | Truncate+dedupe a copy of the overflow before it is sent to the summarizer. |
 | `never` | Never rewrite tool results. | Overflow is sent as-is. Individual tool bodies are still clipped to 2000 characters *inside* the summarizer prompt builder so a compact pass cannot blow its own context. |
 
 Accepted aliases: `true` / `on` / `1` / `yes` / `all` → `always`; `false` / `off` / `0` / `no` / `none` → `never`; anything else (including empty) → `compact_only`.
 
 **When to use which**
 
-- `compact_only` — default for llama.cpp / llama-swap prefix cache. Long tool-call storms no longer invalidate KV on the next user message. You pay the full tool-token cost until a compact fires; after it fires the prefix was going to rebuild anyway.
-- `always` — maximum token savings on every turn, and a safety cap on a single huge tool result even when the thread is still under the trigger. Expect cache rebuilds after duplicate tools or when a result newly crosses `TOOL_TRUNCATE_RATIO`.
+- `always` — default. Caps a single huge tool result on every turn (even while the thread is still under the trigger) and saves tokens. Deterministic truncation keeps the model's view stable, so the prefix cache stays warm for the same truncated body. Cache only rebuilds if a previously-short tool later crosses the limit, or if dedupe rewrites an earlier message.
+- `compact_only` — leave live tool results untouched until a compact fires. You pay the full tool-token cost until then; after a compact the prefix was going to rebuild anyway.
 - `never` — raw tool text always. Only the summarizer’s internal 2000-char clip still applies.
 
 Hashes used as anchors are computed on the **original** message, so switching this flag does not orphan existing `last_anchor` rows.
@@ -266,11 +266,21 @@ Used only to decide *when* to compact.
 | `CHUNK_RATIO` | `0.25` | Max size of one multi-pass compact bite. |
 | `TOOL_TRUNCATE_RATIO` | `0.05` | Max size of one tool body before head/tail trim (when mutations run). |
 
+Absolute ceilings (tokens) on the ratio-derived budgets. Ratios still scale with `num_ctx`; these stop a very large KV from producing absurd values. Converted to characters via `CHARS_PER_TOKEN` at use time. `0` = no cap. Defaults leave ~128k behavior unchanged and start clamping around 256k–1M.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_ACTIVE_TOKENS` | `120000` | Ceiling on the verbatim recent window. |
+| `MAX_SUMMARY_TOKENS` | `32000` | Ceiling on the persistent summary target. |
+| `MAX_CHUNK_TOKENS` | `48000` | Ceiling on one multi-pass compact bite. |
+| `MAX_TOOL_TRUNCATE_TOKENS` | `12000` | Ceiling on a single tool result before head/tail trim. |
+| `MAX_PINS_TOKENS` | `8000` | Ceiling on the total injected pin section. |
+
 ### Tool mutations
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TOOL_OUTPUT_MUTATIONS` | `compact_only` | `compact_only` \| `always` \| `never`. See [Tool output mutations](#tool-output-mutations). |
+| `TOOL_OUTPUT_MUTATIONS` | `always` | `always` \| `compact_only` \| `never`. See [Tool output mutations](#tool-output-mutations). |
 
 ### Summarizer
 
@@ -322,7 +332,7 @@ curl -s http://127.0.0.1:11435/version
 
 ## Operational notes
 
-- **Prefix cache.** Any compact rebuilds the prompt prefix (new system summary). That is expected and rare. Tool truncate/dedupe on ordinary turns is what used to bust cache every time an agent dumped a large or repeated tool result — that is why `TOOL_OUTPUT_MUTATIONS` defaults to `compact_only`.
+- **Prefix cache.** Any compact rebuilds the prompt prefix (new system summary). That is expected and rare. Tool truncation is deterministic, so the default `TOOL_OUTPUT_MUTATIONS=always` keeps the model's view of an oversized tool body stable across turns and does not invalidate the KV cache for that prefix. Cache rebuilds only if a previously-short tool later crosses the limit, or if dedupe rewrites an earlier message.
 - **`INJECT_SYSTEM_DIRECTIVE`.** Injects into the system prompt, not the last user message. Last-user injection moved every turn and invalidated KV.
 - **Anchor miss.** If the client resends a rewritten history whose hashes no longer include `last_anchor`, the proxy logs `[Delta Guard Warning]` and treats the whole conversation as uncompacted. The stored summary is still prepended. Usually this means the client is not replaying the original messages.
 - **Failed compact.** Previous summary and anchor stay. The current turn is forwarded uncompacted. The next turn can try again. Model-not-found now logs an explicit error.
@@ -345,6 +355,7 @@ curl -s http://127.0.0.1:11435/version
 
 ## Changelog (behavior that matters)
 
+- **v2.5.0** — Default `TOOL_OUTPUT_MUTATIONS=always`. Truncation is deterministic, so repeated truncation of the same oversized tool result does not invalidate the llama.cpp prefix cache. Anchors remain based on the original message. Absolute token ceilings (`MAX_ACTIVE_TOKENS`, `MAX_SUMMARY_TOKENS`, `MAX_CHUNK_TOKENS`, `MAX_TOOL_TRUNCATE_TOKENS`, `MAX_PINS_TOKENS`) clamp ratio-derived budgets on very large context windows.
 - **v2.4.1** — Default `SUMMARY_MODEL=auto`. Explicit ERROR log (including model-not-found) when compaction is skipped; full history still forwarded. Removed residual hard-coded model fallbacks.
-- **v2.4.0** — `TOOL_OUTPUT_MUTATIONS` (`compact_only` / `always` / `never`). Default `compact_only`: live tool results are forwarded verbatim; truncate+dedupe run on the compact overflow copy and on the post-compact active window. `/version` reports the mode.
+- **v2.4.0** — `TOOL_OUTPUT_MUTATIONS` (`compact_only` / `always` / `never`). Originally defaulted to `compact_only`. `/version` reports the mode.
 - **v2.3.2** — Chat backend follows the client path. `SUMMARY_MODEL=auto` uses that same backend. Directive injects into the system prompt. Default DB is `proxy_cache.db` beside `app.py`. `CHARS_PER_TOKEN=2.55`.

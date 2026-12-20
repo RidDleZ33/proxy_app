@@ -66,13 +66,17 @@ def _env_float(name, default):
         return default
 
 
-def _env_tool_mutation_mode(name, default="compact_only"):
+def _env_tool_mutation_mode(name, default="always"):
     """
     How aggressively the proxy rewrites tool-result messages before forwarding.
 
-    always        — truncate + dedupe on every request (saves tokens, busts
-                    llama.cpp prefix cache whenever a new duplicate appears
-                    or a previously-short tool grows past the limit)
+    always        — truncate + dedupe on every request. Truncation is
+                    deterministic (same body + limit always yields the same
+                    head/banner/tail), so repeated truncation of the same
+                    oversized tool result does not invalidate the llama.cpp
+                    prefix cache. Cache only rebuilds if a previously-short
+                    tool later crosses the limit, or if dedupe rewrites an
+                    earlier message.
     compact_only  — leave live tool results untouched until a compact fires;
                     then rewrite overflow (summarizer input) and the active
                     window. Cache already rebuilds on compact.
@@ -175,7 +179,17 @@ ACTIVE_RATIO = _env_float("ACTIVE_RATIO", 0.45)
 SUMMARY_RATIO = _env_float("SUMMARY_RATIO", 0.12)
 CHUNK_RATIO = _env_float("CHUNK_RATIO", 0.25)
 TOOL_TRUNCATE_RATIO = _env_float("TOOL_TRUNCATE_RATIO", 0.05)
-TOOL_OUTPUT_MUTATIONS = _env_tool_mutation_mode("TOOL_OUTPUT_MUTATIONS", "compact_only")
+# Absolute ceilings (tokens) on the ratio-derived budgets.
+# Ratios still scale with num_ctx; these stop a very large KV from producing
+# absurd values. Converted to chars via CHARS_PER_TOKEN at use time.
+# 0 = no cap. Defaults leave ~128k behavior unchanged and start clamping
+# around 256k–1M.
+MAX_ACTIVE_TOKENS = _env_int("MAX_ACTIVE_TOKENS", 120000)
+MAX_SUMMARY_TOKENS = _env_int("MAX_SUMMARY_TOKENS", 32000)
+MAX_CHUNK_TOKENS = _env_int("MAX_CHUNK_TOKENS", 48000)
+MAX_TOOL_TRUNCATE_TOKENS = _env_int("MAX_TOOL_TRUNCATE_TOKENS", 12000)
+MAX_PINS_TOKENS = _env_int("MAX_PINS_TOKENS", 8000)
+TOOL_OUTPUT_MUTATIONS = _env_tool_mutation_mode("TOOL_OUTPUT_MUTATIONS", "always")
 
 INJECT_SYSTEM_DIRECTIVE = _env_bool("INJECT_SYSTEM_DIRECTIVE", False)
 SYSTEM_DIRECTIVE = os.getenv("SYSTEM_DIRECTIVE", "").strip()
@@ -305,10 +319,10 @@ HEADER_ACTIVE = (
 
 HEADER_PINS = (
     "\n\n--- [SYSTEM NOTICE: PINNED BOOKMARKS] ---\n"
-    "The following excerpts were explicitly bookmarked by the assistant for high-fidelity preservation. "
-    "They survive context compaction and should be treated as authoritative.\n"
-    "To add a pin emit: <bookmark id=\"short-name\">exact text or code</bookmark>\n"
-    "To remove a pin emit: <unpin id=\"short-name\"/>\n\n"
+    "The following excerpts were bookmarked by the assistant and applied at the last context compaction. "
+    "They are authoritative until the next compaction.\n"
+    "Pins and unpins you emit now are recorded in the conversation but are NOT applied until the next compaction. "
+    "An <unpin> you see later in the history means that pin is no longer wanted and will be removed at the next compaction.\n\n"
 )
 
 BOOKMARK_DIRECTIVE = (
@@ -317,7 +331,10 @@ BOOKMARK_DIRECTIVE = (
     "You may preserve critical excerpts at full fidelity across context compaction by emitting markers:\n"
     "  <bookmark id=\"short-stable-name\">exact text, code, error, schema, or decision to keep</bookmark>\n"
     "  <unpin id=\"short-stable-name\"/>\n"
-    "Pins are stored separately from the summary and are always re-injected. Use them for things you know you will need later (API shapes, confirmed constraints, key file contents, ruling-out decisions). Do not over-pin.\n"
+    "Timing: markers are applied only at the next compaction. Until then the current pin set above stays exactly as it is, "
+    "and your new bookmarks/unpins remain visible in the conversation. After compaction, bookmarked excerpts are injected here "
+    "and unpinned ones are gone. Use pins for things you will still need after the history is summarized "
+    "(API shapes, confirmed constraints, key file contents, ruling-out decisions). Do not over-pin.\n"
 )
 
 # Regexes for model-emitted markers
@@ -504,11 +521,29 @@ def calculate_dynamic_thresholds(body):
 
     total_ctx_chars = num_ctx * CHARS_PER_TOKEN
     trigger_chars = int(total_ctx_chars * TRIGGER_RATIO)
-    target_active_chars = int(total_ctx_chars * ACTIVE_RATIO)
-    summary_budget_chars = max(1000, int(total_ctx_chars * SUMMARY_RATIO))
-    chunk_limit_chars = int(total_ctx_chars * CHUNK_RATIO)
-    tool_truncate_limit = int(total_ctx_chars * TOOL_TRUNCATE_RATIO)
+    target_active_chars = _cap_tokens(int(total_ctx_chars * ACTIVE_RATIO), MAX_ACTIVE_TOKENS, "active")
+    summary_budget_chars = _cap_tokens(
+        max(1000, int(total_ctx_chars * SUMMARY_RATIO)), MAX_SUMMARY_TOKENS, "summary"
+    )
+    chunk_limit_chars = _cap_tokens(int(total_ctx_chars * CHUNK_RATIO), MAX_CHUNK_TOKENS, "chunk")
+    tool_truncate_limit = _cap_tokens(
+        int(total_ctx_chars * TOOL_TRUNCATE_RATIO), MAX_TOOL_TRUNCATE_TOKENS, "tool_truncate"
+    )
     return num_ctx, trigger_chars, target_active_chars, summary_budget_chars, chunk_limit_chars, tool_truncate_limit
+
+
+def _cap_tokens(value_chars, cap_tokens, label):
+    """Apply an absolute token ceiling. 0 or negative cap means no limit."""
+    if not cap_tokens or cap_tokens <= 0:
+        return value_chars
+    cap_chars = int(cap_tokens * CHARS_PER_TOKEN)
+    if value_chars > cap_chars:
+        logger.info(
+            f"[Budget Cap]: {label} {int(value_chars / CHARS_PER_TOKEN)} tokens "
+            f"clamped to {cap_tokens}"
+        )
+        return cap_chars
+    return value_chars
 
 
 def estimate_length(msg):
@@ -567,11 +602,23 @@ def sanitize_tool_outputs(messages, max_tool_limit):
     return sanitized
 
 
-def deduplicate_tool_outputs(messages):
+def deduplicate_tool_outputs(messages, prune_older=False):
+    """
+    Collapse identical tool bodies.
+
+    Default (prune_older=False): walk oldest → newest. The first copy of a
+    body is kept verbatim; later duplicates are replaced. Historical messages
+    that were sent in full stay in full, so the prefix cache is not invalidated
+    by a new duplicate appearing.
+
+    prune_older=True: walk newest → oldest and rewrite earlier copies. Use this
+    only on a compact path, where the prefix is rebuilt anyway.
+    """
     seen_signatures = set()
     sanitized = []
     pruned_count = 0
-    for msg in reversed(messages):
+    iterable = reversed(messages) if prune_older else messages
+    for msg in iterable:
         m = dict(msg)
         if m.get("role") == "tool":
             content = str(m.get("content", "")).strip()
@@ -582,9 +629,12 @@ def deduplicate_tool_outputs(messages):
             else:
                 seen_signatures.add(content_hash)
         sanitized.append(m)
+    if prune_older:
+        sanitized = list(reversed(sanitized))
     if pruned_count:
-        logger.info(f"[Deduplication Guard]: Pruned {pruned_count} duplicate tool output(s).")
-    return list(reversed(sanitized))
+        direction = "older" if prune_older else "newer"
+        logger.info(f"[Deduplication Guard]: Pruned {pruned_count} {direction} duplicate tool output(s).")
+    return sanitized
 
 
 def compute_stable_hash(msg):
@@ -1031,13 +1081,8 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
         messages = sanitize_tool_outputs(messages, TOOL_TRUNCATE_LIMIT)
         messages = deduplicate_tool_outputs(messages)
 
-    # Extract bookmarks / unpins from assistant messages (experimental)
-    pins_changed = False
-    if PINS_ENABLED:
-        latest_pins, pins_changed = extract_and_apply_markers(messages, latest_pins)
-        if pins_changed:
-            logger.info(f"[Pins]: updated pin set ({len(latest_pins)} pins)")
-
+    # Pins are applied only at compaction (see compact success path). Scanning
+    # and injecting on every turn would change the system prefix mid-cache.
     system_msgs = [m for m in messages if m.get("role") == "system"]
     conversation = [m for m in messages if m.get("role") != "system"]
 
@@ -1130,7 +1175,7 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
                 compact_src = [dict(m) for m in overflow_delta]
                 if TOOL_OUTPUT_MUTATIONS != "never":
                     compact_src = sanitize_tool_outputs(compact_src, TOOL_TRUNCATE_LIMIT)
-                    compact_src = deduplicate_tool_outputs(compact_src)
+                    compact_src = deduplicate_tool_outputs(compact_src, prune_older=True)
                 updated_summary, ok = run_chunked_compaction(
                     latest_summary,
                     compact_src,
@@ -1143,6 +1188,13 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
                 )
             if ok:
                 new_anchor_hash = get_message_hash(overflow_delta[-1])
+                # Apply bookmarks/unpins found in the overflow being compacted.
+                # Markers in the still-active window stay in the conversation
+                # and are applied at the next compaction.
+                if PINS_ENABLED:
+                    latest_pins, pins_changed = extract_and_apply_markers(overflow_delta, latest_pins)
+                    if pins_changed:
+                        logger.info(f"[Pins]: applied markers from compacted overflow ({len(latest_pins)} pins)")
                 logger.info(f"[Anchor Update]: Set anchor to last overflow msg ({new_anchor_hash[:8]}...)")
                 update_chat_state(root_key, updated_summary, new_anchor_hash, latest_pins)
                 latest_summary = updated_summary
@@ -1163,11 +1215,6 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     else:
         logger.info("[Context Audit]: Effective footprint within safe boundaries. Bypassing compaction.")
 
-    # Persist pin changes even when no compaction ran
-    if PINS_ENABLED and pins_changed:
-        update_chat_state(root_key, latest_summary, last_compacted_hash, latest_pins)
-        logger.info("[Pins]: persisted pin update without compaction.")
-
     sys_content = system_msgs[0].get("content", "") if system_msgs else "You are a helpful AI assistant."
     structured_system_prompt = sys_content
     if latest_summary:
@@ -1176,6 +1223,7 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     # Inject pins (after summary, before directive)
     if PINS_ENABLED and latest_pins:
         pin_budget = max(500, int(num_ctx * CHARS_PER_TOKEN * PINS_RATIO))
+        pin_budget = _cap_tokens(pin_budget, MAX_PINS_TOKENS, "pins")
         pin_text = format_pins(latest_pins, pin_budget)
         if pin_text:
             structured_system_prompt += f"{HEADER_PINS}{pin_text}\n"
@@ -1216,8 +1264,9 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
             recent_untouched.insert(0, fallback_user)
 
     final_payload = [{"role": "system", "content": structured_system_prompt}] + recent_untouched
-    if PINS_ENABLED:
-        final_payload = strip_markers_from_messages(final_payload)
+    # Leave bookmark/unpin markers in the live messages so the model can see
+    # them until the next compaction applies them. Only strip from the system
+    # prompt copy is unnecessary; markers live in assistant turns.
     final_payload = strip_internal_fields(final_payload)
     final_chars = sum(estimate_length(m) for m in final_payload)
     logger.info(
@@ -1308,6 +1357,11 @@ def get_version():
         "chars_per_token": CHARS_PER_TOKEN,
         "tool_output_mutations": TOOL_OUTPUT_MUTATIONS,
         "tool_truncate_ratio": TOOL_TRUNCATE_RATIO,
+        "max_tool_truncate_tokens": MAX_TOOL_TRUNCATE_TOKENS,
+        "max_summary_tokens": MAX_SUMMARY_TOKENS,
+        "max_chunk_tokens": MAX_CHUNK_TOKENS,
+        "max_active_tokens": MAX_ACTIVE_TOKENS,
+        "max_pins_tokens": MAX_PINS_TOKENS,
     })
 
 
