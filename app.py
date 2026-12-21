@@ -582,6 +582,9 @@ def _tok(chars):
         return int(abs(chars) / CHARS_PER_TOKEN)
     except (TypeError, ZeroDivisionError):
         return 0
+
+
+def _cap_tokens(value_chars, cap_tokens, label):
     """Apply an absolute token ceiling. 0 or negative cap means no limit."""
     if not cap_tokens or cap_tokens <= 0:
         return value_chars
