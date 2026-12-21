@@ -348,6 +348,50 @@ _UNPIN_RE = re.compile(
 )
 
 
+def strip_proxy_injections(system_content):
+    """Remove blocks this proxy previously injected so they are not doubled
+    when the client echoes the cleaned payload back.
+    Returns (cleaned_content, embedded_anchor_or_None).
+    """
+    text = system_content if isinstance(system_content, str) else str(system_content or "")
+    embedded = None
+    m = re.search(r"<!--\s*proxy-anchor:([0-9a-fA-F]+)\s*-->", text)
+    if m:
+        embedded = m.group(1)
+        text = text[: m.start()] + text[m.end() :]
+
+    def _cut_from(marker):
+        nonlocal text
+        idx = text.find(marker)
+        if idx != -1:
+            text = text[:idx]
+
+    _cut_from("--- [SYSTEM NOTICE: PERSISTENT EXECUTION STATE SUMMARY] ---")
+    _cut_from("--- [SYSTEM NOTICE: PINNED BOOKMARKS] ---")
+    _cut_from("[SYSTEM DIRECTIVE: BOOKMARK / PIN CAPABILITY]")
+    _cut_from("[SYSTEM DIRECTIVE: ACTIVE EXECUTION RULES")
+    return text.rstrip(), embedded
+
+
+def strip_active_banner(content):
+    if not isinstance(content, str):
+        return content
+    marker = "--- [SYSTEM NOTICE: ACTIVE WORKING CONTEXT] ---"
+    idx = content.find(marker)
+    if idx == -1:
+        return content
+    # Drop the banner and the following explanatory line.
+    rest = content[idx + len(marker) :]
+    nl = rest.find("\n")
+    if nl != -1:
+        rest = rest[nl + 1 :]
+        if rest.startswith("The following recent context"):
+            nl2 = rest.find("\n")
+            rest = rest[nl2 + 1 :] if nl2 != -1 else ""
+    return rest.lstrip("\n")
+    return hashlib.md5(content.encode("utf-8")).hexdigest()[:8]
+
+
 def _pin_id_from_content(content):
     return hashlib.md5(content.encode("utf-8")).hexdigest()[:8]
 
@@ -1103,7 +1147,16 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
         return messages
 
     uncompacted_conversation = conversation
+    anchor_from_echo = None
+    if system_msgs:
+        raw_sys = system_msgs[0].get("content", "")
+        cleaned_sys, embedded_anchor = strip_proxy_injections(raw_sys)
+        system_msgs[0] = dict(system_msgs[0])
+        system_msgs[0]["content"] = cleaned_sys
+        if embedded_anchor:
+            anchor_from_echo = embedded_anchor
     if last_compacted_hash:
+        found = False
         for idx in range(len(conversation) - 1, -1, -1):
             if get_message_hash(conversation[idx]) == last_compacted_hash:
                 uncompacted_conversation = conversation[idx + 1 :]
@@ -1111,8 +1164,20 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
                     f"[Delta Guard]: Stripping {idx + 1} historical messages up to anchor idx {idx} "
                     f"({last_compacted_hash[:8]}...)"
                 )
+                found = True
                 break
-        else:
+        if not found and anchor_from_echo and anchor_from_echo == last_compacted_hash:
+            # Client echoed our cleaned payload. The anchor message was stripped
+            # from what we returned, so it cannot be in the stream. The incoming
+            # conversation is already the post-anchor tail.
+            uncompacted_conversation = conversation
+            logger.info(
+                f"[Delta Guard]: Anchor {last_compacted_hash[:8]}... recovered from echoed "
+                f"system marker. Incoming history is the post-compact tail "
+                f"({len(conversation)} msgs)."
+            )
+            found = True
+        if not found:
             logger.warning(
                 f"[Delta Guard Warning]: Anchor hash {last_compacted_hash[:8]}... not found in conversation stream!"
             )
@@ -1212,6 +1277,7 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
                 logger.info(f"[Anchor Update]: Set anchor to last overflow msg ({new_anchor_hash[:8]}...)")
                 update_chat_state(root_key, updated_summary, new_anchor_hash, latest_pins)
                 latest_summary = updated_summary
+                last_compacted_hash = new_anchor_hash
                 if TOOL_OUTPUT_MUTATIONS == "compact_only":
                     recent_untouched = sanitize_tool_outputs(recent_untouched, TOOL_TRUNCATE_LIMIT)
                     recent_untouched = deduplicate_tool_outputs(recent_untouched)
@@ -1230,7 +1296,10 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
         logger.info("[Context Audit]: Effective footprint within safe boundaries. Bypassing compaction.")
 
     sys_content = system_msgs[0].get("content", "") if system_msgs else "You are a helpful AI assistant."
-    structured_system_prompt = sys_content
+    # system_msgs[0] was already stripped of prior injections above.
+    structured_system_prompt = sys_content.rstrip()
+    if last_compacted_hash:
+        structured_system_prompt += f"\n<!-- proxy-anchor:{last_compacted_hash} -->"
     if latest_summary:
         structured_system_prompt += f"{HEADER_SUMMARY}{latest_summary}\n"
 
@@ -1258,8 +1327,8 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
 
     if recent_untouched and latest_summary:
         first_active_content = str(recent_untouched[0].get("content", ""))
-        if HEADER_ACTIVE not in first_active_content:
-            recent_untouched[0]["content"] = f"{HEADER_ACTIVE}\n{first_active_content}"
+        first_active_content = strip_active_banner(first_active_content)
+        recent_untouched[0]["content"] = f"{HEADER_ACTIVE}\n{first_active_content}"
 
     has_valid_user = any(
         m.get("role") == "user" and str(m.get("content", "")).strip() != ""
