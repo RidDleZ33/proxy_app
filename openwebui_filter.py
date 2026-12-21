@@ -7,6 +7,7 @@ description: Resolves workspace base_model_id and num_ctx, then compacts message
 
 from typing import Any, Dict, Optional, Tuple
 from pydantic import BaseModel, Field
+import json
 import requests
 
 try:
