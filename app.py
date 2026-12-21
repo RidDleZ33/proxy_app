@@ -679,29 +679,32 @@ def first_user_message(messages):
 
 
 def get_chat_root_key(messages, body=None):
-    """Stable thread id: client chat id if present, else first user message."""
+    """Stable thread id: client chat id if present, else first user message.
+
+    Returns (key, source) so logs can show why two turns split.
+    """
     body = body or {}
     for key in ("chat_id", "conversation_id", "session_id"):
         value = body.get(key)
         if value:
-            return f"id:{value}"
+            return f"id:{value}", f"body.{key}"
     nested = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
     for key in ("chat_id", "conversation_id", "session_id"):
         value = nested.get(key)
         if value:
-            return f"id:{value}"
+            return f"id:{value}", f"metadata.{key}"
 
     user = first_user_message(messages)
     if not user:
         if not messages:
-            return "default_chat"
+            return "default_chat", "empty"
         first = messages[0]
         return hashlib.md5(
             f"{first.get('role', '')}:{first.get('content', '')}".encode("utf-8")
-        ).hexdigest()
+        ).hexdigest(), "first-message-hash"
     return hashlib.md5(
         f"user:{user.get('content', '')}".encode("utf-8")
-    ).hexdigest()
+    ).hexdigest(), "first-user-hash"
 
 
 def _keep_alive_for_pass(is_last_pass):
@@ -1063,15 +1066,15 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     except RuntimeError:
         pass
 
-    root_key = get_chat_root_key(messages, body)
+    root_key, key_source = get_chat_root_key(messages, body)
     chat_state = get_or_create_chat_state(root_key)
     latest_summary = chat_state["summary"]
     last_compacted_hash = chat_state["last_anchor"]
     latest_pins = chat_state.get("pins") or []
 
     logger.info(
-        f"[Chat Thread]: req={req_id} key={root_key[:16]}... backend={chat_backend} "
-        f"model={chat_model} (PID {os.getpid()})"
+        f"[Chat Thread]: req={req_id} key={root_key[:16]}... source={key_source} "
+        f"backend={chat_backend} model={chat_model} (PID {os.getpid()})"
     )
 
     num_ctx, TRIGGER_CHARS, TARGET_ACTIVE_CHARS, SUMMARY_BUDGET_CHARS, CHUNK_LIMIT_CHARS, TOOL_TRUNCATE_LIMIT = calculate_dynamic_thresholds(body)
