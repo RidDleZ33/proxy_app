@@ -10,6 +10,8 @@ import os
 import re
 import sys
 import sqlite3
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from flask import Flask, jsonify, request, Response
@@ -828,8 +830,66 @@ def run_anchored_compaction(
             content = content[:8000] + "\n...[message truncated for compaction pass]..."
         user_payload_text += f"[{role.upper()}]: {content}\n"
 
+def _read_stream_until_done(resp, idle_timeout):
+    """Read an SSE or NDJSON stream. Fail only if no bytes arrive for idle_timeout."""
+    parts = []
+    last = time.time()
+    for raw in resp.iter_lines(decode_unicode=True):
+        last = time.time()
+        if raw is None:
+            if time.time() - last > idle_timeout:
+                raise TimeoutError(f"no stream data for {idle_timeout}s")
+            continue
+        line = raw.strip()
+        if not line or line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            line = line[5:].strip()
+        if line == "[DONE]":
+            break
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        # OpenAI SSE delta
+        choices = obj.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta") or {}
+            piece = delta.get("content") or ""
+            if not piece and isinstance(choices[0].get("message"), dict):
+                piece = choices[0]["message"].get("content") or ""
+            if piece:
+                parts.append(piece)
+            continue
+        # Ollama NDJSON
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        piece = msg.get("content") or obj.get("response") or ""
+        if piece:
+            parts.append(piece)
+        if obj.get("done"):
+            break
+        if time.time() - last > idle_timeout:
+            raise TimeoutError(f"no stream data for {idle_timeout}s")
+    return "".join(parts)
+
+
+def _post_compact_stream(url, payload, idle_timeout):
+    """POST with stream=True. Idle timeout resets on every chunk; no hard total cap."""
+    payload = dict(payload)
+    payload["stream"] = True
+    # connect timeout 15s, read timeout = idle so a stall fails but a slow
+    # generation that keeps emitting does not.
+    resp = requests.post(url, json=payload, stream=True, timeout=(15, idle_timeout))
+    try:
+        if resp.status_code != 200:
+            return resp.status_code, resp.text or "", ""
+        text = _read_stream_until_done(resp, idle_timeout)
+        return 200, "", text
+    finally:
+        resp.close()
+
     keep_alive = _keep_alive_for_pass(is_last_pass)
-    timeout = compact_http_timeout()
+    idle_timeout = compact_http_timeout() or 180
 
     try:
         if compact_backend == "llamaswap":
@@ -849,37 +909,37 @@ def run_anchored_compaction(
                     {"role": "user", "content": user_payload_text},
                 ],
                 "temperature": 0.2,
-                "stream": False,
+                "stream": True,
             }
             if keep_alive is not None:
                 payload["keep_alive"] = keep_alive
                 payload.setdefault("options", {})["keep_alive"] = keep_alive
-            res = requests.post(target_endpoint, json=payload, timeout=timeout)
-            if res.status_code == 200:
-                updated_summary = strip_think_tags(res.json()["choices"][0]["message"]["content"].strip())
+            status, err_text, content = _post_compact_stream(target_endpoint, payload, idle_timeout)
+            if status == 200:
+                updated_summary = strip_think_tags((content or "").strip())
                 if not updated_summary:
                     logger.error("[Compactor Error via llama-swap]: Empty summary body.")
                     return existing_summary, False
                 logger.info("[Compactor Pass via llama-swap]: State updated successfully.")
                 return updated_summary, True
-            body_snip = (res.text or "")[:2000]
+            body_snip = (err_text or "")[:2000]
             pretty = body_snip
             try:
-                pretty = json.dumps(res.json(), indent=2, ensure_ascii=False)
+                pretty = json.dumps(json.loads(err_text), indent=2, ensure_ascii=False)
                 if len(pretty) > 2000:
                     pretty = pretty[:2000] + "\n...[truncated]..."
             except Exception:
                 pass
-            if res.status_code == 404 or "not found" in body_snip.lower() or "model" in body_snip.lower() and "not" in body_snip.lower():
+            if status == 404 or "not found" in body_snip.lower():
                 _log_block(
                     logging.ERROR,
-                    f"[Compactor]: Summary model '{compact_model}' not found on llama-swap (HTTP {res.status_code}). Compaction skipped; full history forwarded.",
+                    f"[Compactor]: Summary model '{compact_model}' not found on llama-swap (HTTP {status}). Compaction skipped; full history forwarded.",
                     pretty,
                 )
             else:
                 _log_block(
                     logging.ERROR,
-                    f"[Compactor Error via llama-swap]: HTTP {res.status_code}",
+                    f"[Compactor Error via llama-swap]: HTTP {status}",
                     pretty,
                 )
             return existing_summary, False
@@ -892,42 +952,37 @@ def run_anchored_compaction(
                 {"role": "system", "content": system_instruction},
                 {"role": "user", "content": user_payload_text},
             ],
-            "stream": False,
+            "stream": True,
             "options": {"temperature": 0.2},
         }
         if keep_alive is not None:
             payload["keep_alive"] = keep_alive
-        res = requests.post(target_endpoint, json=payload, timeout=timeout)
-        if res.status_code == 200:
-            data = res.json()
-            content = ""
-            if isinstance(data.get("message"), dict):
-                content = data["message"].get("content", "") or ""
-            content = content or data.get("response", "") or ""
-            updated_summary = strip_think_tags(content.strip())
+        status, err_text, content = _post_compact_stream(target_endpoint, payload, idle_timeout)
+        if status == 200:
+            updated_summary = strip_think_tags((content or "").strip())
             if not updated_summary:
                 logger.error("[Compactor Error via Ollama]: Empty summary body.")
                 return existing_summary, False
             logger.info("[Compactor Pass via Ollama]: State updated successfully.")
             return updated_summary, True
-        body_snip = (res.text or "")[:2000]
+        body_snip = (err_text or "")[:2000]
         pretty = body_snip
         try:
-            pretty = json.dumps(res.json(), indent=2, ensure_ascii=False)
+            pretty = json.dumps(json.loads(err_text), indent=2, ensure_ascii=False)
             if len(pretty) > 2000:
                 pretty = pretty[:2000] + "\n...[truncated]..."
         except Exception:
             pass
-        if res.status_code == 404 or "not found" in body_snip.lower() or "model" in body_snip.lower() and "not" in body_snip.lower():
+        if status == 404 or "not found" in body_snip.lower():
             _log_block(
                 logging.ERROR,
-                f"[Compactor]: Summary model '{compact_model}' not found on Ollama (HTTP {res.status_code}). Compaction skipped; full history forwarded.",
+                f"[Compactor]: Summary model '{compact_model}' not found on Ollama (HTTP {status}). Compaction skipped; full history forwarded.",
                 pretty,
             )
         else:
             _log_block(
                 logging.ERROR,
-                f"[Compactor Error via Ollama]: HTTP {res.status_code}",
+                f"[Compactor Error via Ollama]: HTTP {status}",
                 pretty,
             )
         return existing_summary, False
@@ -1461,13 +1516,42 @@ def openwebui_transform_filter():
         f"[Payload Scraper]: Workspace '{body.get('id') or body.get('model')}' "
         f"-> Base Model: '{target_model}' | Target Context: {dynamic_ctx} tokens"
     )
-    if messages:
+
+    def generate():
+        # Space keepalives so the filter's read timeout keeps resetting
+        # while a multi-pass compact runs.
+        yield b" \n"
+        if not messages:
+            yield json.dumps({"messages": messages}).encode("utf-8") + b"\n"
+            return
         body["num_ctx"] = dynamic_ctx
-        cleaned = process_and_tier_messages(
-            messages, body, chat_model=target_model, chat_backend="llamaswap"
-        )
-        return jsonify({"messages": cleaned})
-    return jsonify({"messages": messages})
+        done = {"result": None, "error": None}
+
+        def work():
+            try:
+                done["result"] = process_and_tier_messages(
+                    messages, body, chat_model=target_model, chat_backend="llamaswap"
+                )
+            except Exception as e:
+                done["error"] = e
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        while t.is_alive():
+            t.join(15)
+            if t.is_alive():
+                yield b" \n"
+        if done["error"] is not None:
+            logger.error(f"[Transform]: compaction failed: {done['error']}")
+            yield json.dumps({"messages": messages, "error": str(done["error"])}).encode("utf-8") + b"\n"
+            return
+        yield json.dumps({"messages": done["result"]}).encode("utf-8") + b"\n"
+
+    return Response(
+        generate(),
+        mimetype="application/x-ndjson",
+        headers={"X-Accel-Buffering": "no", "Cache-Control": "no-cache"},
+    )
 
 
 @app.route("/v1/chat/completions", methods=["POST"])

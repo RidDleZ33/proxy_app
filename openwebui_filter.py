@@ -1,7 +1,7 @@
 """
 title: Context Compaction Proxy Filter
 author: Local AI Specialist
-version: 2.2.0
+version: 2.3.0
 description: Resolves workspace base_model_id and num_ctx, then compacts messages via the proxy. Configurable to run on every model call (request) or once per user turn (inlet).
 """
 
@@ -26,8 +26,8 @@ class Filter:
             description="URL of the compaction proxy /v1/transform endpoint.",
         )
         TIMEOUT_SECS: int = Field(
-            default=300,
-            description="Timeout in seconds for proxy transformation requests.",
+            default=0,
+            description="Idle timeout in seconds for the proxy stream. 0 = wait as long as keepalives arrive.",
         )
         DEFAULT_NUM_CTX: int = Field(
             default=32768,
@@ -143,17 +143,31 @@ class Filter:
         if chat_id:
             payload["chat_id"] = chat_id
 
+        idle = self.valves.TIMEOUT_SECS or 180
         try:
             response = requests.post(
                 self.valves.PROXY_URL,
                 json=payload,
-                timeout=self.valves.TIMEOUT_SECS,
+                stream=True,
+                timeout=(15, idle),
             )
 
             if response.status_code == 200:
-                data = response.json()
-                if "messages" in data:
-                    body["messages"] = data["messages"]
+                final = None
+                for raw in response.iter_lines(decode_unicode=True):
+                    if not raw:
+                        continue
+                    line = raw.strip()
+                    if not line or line == " ":
+                        continue
+                    try:
+                        final = json.loads(line)
+                    except Exception:
+                        continue
+                if isinstance(final, dict) and "messages" in final:
+                    body["messages"] = final["messages"]
+                else:
+                    print("[Proxy Filter Error]: stream ended without a messages payload")
             else:
                 print(
                     f"[Proxy Filter Error]: Container returned HTTP"
