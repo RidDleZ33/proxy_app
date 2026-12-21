@@ -388,7 +388,7 @@ def extract_and_apply_markers(messages, existing_pins):
                 continue
             if len(pin_content) > MAX_PIN_CHARS:
                 pin_content = pin_content[:MAX_PIN_CHARS] + "\n...[pin truncated]"
-                logger.warning(f"[Pins]: bookmark truncated to {MAX_PIN_CHARS} chars")
+                logger.warning(f"[Pins]: bookmark truncated to {_tok(MAX_PIN_CHARS)} tokens")
             if not pin_id:
                 pin_id = _pin_id_from_content(pin_content)
             pins_by_id[pin_id] = {
@@ -532,15 +532,19 @@ def calculate_dynamic_thresholds(body):
     return num_ctx, trigger_chars, target_active_chars, summary_budget_chars, chunk_limit_chars, tool_truncate_limit
 
 
-def _cap_tokens(value_chars, cap_tokens, label):
+def _tok(chars):
+    """Log helper: characters -> approximate tokens."""
+    try:
+        return int(abs(chars) / CHARS_PER_TOKEN)
+    except (TypeError, ZeroDivisionError):
+        return 0
     """Apply an absolute token ceiling. 0 or negative cap means no limit."""
     if not cap_tokens or cap_tokens <= 0:
         return value_chars
     cap_chars = int(cap_tokens * CHARS_PER_TOKEN)
     if value_chars > cap_chars:
         logger.info(
-            f"[Budget Cap]: {label} {int(value_chars / CHARS_PER_TOKEN)} tokens "
-            f"clamped to {cap_tokens}"
+            f"[Budget Cap]: {label} ~{_tok(value_chars)} tokens clamped to {cap_tokens}"
         )
         return cap_chars
     return value_chars
@@ -990,8 +994,8 @@ def run_chunked_compaction(
         is_last = not remaining
         logger.info(
             f"[Multi-Pass Compactor]: Pass {pass_index} "
-            f"({len(chunk)} msgs, ~{used} chars, "
-            f"summary_in={summary_len}, budget ~{summary_budget_chars // CHARS_PER_TOKEN} tokens)..."
+            f"({len(chunk)} msgs, ~{_tok(used)} tokens, "
+            f"summary_in=~{_tok(summary_len)} tokens, budget ~{_tok(summary_budget_chars)} tokens)..."
         )
         summary, ok = run_anchored_compaction(
             summary,
@@ -1016,8 +1020,8 @@ def run_chunked_compaction(
     # and just warn.
     if summary_budget_chars and summary and len(summary) > summary_budget_chars * 2:
         logger.warning(
-            f"[Multi-Pass Compactor]: Summary is {len(summary)} chars "
-            f"(target ~{summary_budget_chars}). Keeping full output; no hard cut."
+            f"[Multi-Pass Compactor]: Summary is ~{_tok(len(summary))} tokens "
+            f"(target ~{_tok(summary_budget_chars)}). Keeping full output; no hard cut."
         )
 
     return summary, True
@@ -1115,15 +1119,16 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     effective_tokens = int(effective_total_chars / CHARS_PER_TOKEN)
 
     logger.info(
-        f"[Context Audit]: Model Ctx: {num_ctx} tokens | Effective Payload: {effective_total_chars} chars "
-        f"(~{effective_tokens} tokens) | Float Trigger ({int(TRIGGER_RATIO * 100)}%): {TRIGGER_CHARS} chars | "
-        f"Active Target ({int(ACTIVE_RATIO * 100)}%): {TARGET_ACTIVE_CHARS} chars"
+        f"[Context Audit]: Model Ctx: {num_ctx} tokens | Effective Payload: ~{effective_tokens} tokens | "
+        f"Float Trigger ({int(TRIGGER_RATIO * 100)}%): ~{_tok(TRIGGER_CHARS)} tokens | "
+        f"Active Target ({int(ACTIVE_RATIO * 100)}%): ~{_tok(TARGET_ACTIVE_CHARS)} tokens"
     )
 
     recent_untouched = [dict(m) for m in uncompacted_conversation]
     if effective_total_chars >= TRIGGER_CHARS:
         logger.info(
-            f"[Float Trigger Hit]: Effective footprint ({effective_total_chars} chars) EXCEEDED {int(TRIGGER_RATIO * 100)}% threshold. Compacting..."
+            f"[Float Trigger Hit]: Effective footprint (~{_tok(effective_total_chars)} tokens) "
+            f"EXCEEDED {int(TRIGGER_RATIO * 100)}% threshold. Compacting..."
         )
         active_budget = TARGET_ACTIVE_CHARS
         active_idx = len(uncompacted_conversation)
@@ -1140,9 +1145,9 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
 
         logger.info(
             f"[Compaction Plan]: overflow={len(overflow_delta)} msgs "
-            f"({sum(estimate_length(m) for m in overflow_delta)} chars) | "
+            f"({_tok(sum(estimate_length(m) for m in overflow_delta))} tokens) | "
             f"active={len(recent_untouched)} msgs "
-            f"({sum(estimate_length(m) for m in recent_untouched)} chars) | "
+            f"({_tok(sum(estimate_length(m) for m in recent_untouched))} tokens) | "
             f"active_idx={active_idx}"
         )
 
@@ -1230,7 +1235,7 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
         pin_text = format_pins(latest_pins, pin_budget)
         if pin_text:
             structured_system_prompt += f"{HEADER_PINS}{pin_text}\n"
-            logger.info(f"[Pins]: injected {len(latest_pins)} pin(s) (~{len(pin_text)} chars)")
+            logger.info(f"[Pins]: injected {len(latest_pins)} pin(s) (~{_tok(len(pin_text))} tokens)")
 
     if INJECT_BOOKMARK_DIRECTIVE and PINS_ENABLED:
         marker = "[SYSTEM DIRECTIVE: BOOKMARK / PIN CAPABILITY]"
@@ -1273,8 +1278,8 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     final_payload = strip_internal_fields(final_payload)
     final_chars = sum(estimate_length(m) for m in final_payload)
     logger.info(
-        f"[Proxy Complete]: req={req_id} Returning cleaned payload -> {final_chars} chars "
-        f"(~{int(final_chars / CHARS_PER_TOKEN)} tokens) across {len(final_payload)} msgs."
+        f"[Proxy Complete]: req={req_id} Returning cleaned payload -> ~{_tok(final_chars)} tokens "
+        f"across {len(final_payload)} msgs."
     )
     return final_payload
 
