@@ -992,10 +992,16 @@ def run_chunked_compaction(
                 break
 
         is_last = not remaining
+        remaining_chars = sum(estimate_length(m) for m in remaining)
+        if is_last or available <= 0:
+            est_left = 0
+        else:
+            est_left = max(1, -(-remaining_chars // available))  # ceil division
         logger.info(
             f"[Multi-Pass Compactor]: Pass {pass_index} "
             f"({len(chunk)} msgs, ~{_tok(used)} tokens, "
-            f"summary_in=~{_tok(summary_len)} tokens, budget ~{_tok(summary_budget_chars)} tokens)..."
+            f"summary_in=~{_tok(summary_len)} tokens, budget ~{_tok(summary_budget_chars)} tokens, "
+            f"~{est_left} pass(es) left)..."
         )
         summary, ok = run_anchored_compaction(
             summary,
