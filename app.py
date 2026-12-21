@@ -830,64 +830,6 @@ def run_anchored_compaction(
             content = content[:8000] + "\n...[message truncated for compaction pass]..."
         user_payload_text += f"[{role.upper()}]: {content}\n"
 
-def _read_stream_until_done(resp, idle_timeout):
-    """Read an SSE or NDJSON stream. Fail only if no bytes arrive for idle_timeout."""
-    parts = []
-    last = time.time()
-    for raw in resp.iter_lines(decode_unicode=True):
-        last = time.time()
-        if raw is None:
-            if time.time() - last > idle_timeout:
-                raise TimeoutError(f"no stream data for {idle_timeout}s")
-            continue
-        line = raw.strip()
-        if not line or line.startswith(":"):
-            continue
-        if line.startswith("data:"):
-            line = line[5:].strip()
-        if line == "[DONE]":
-            break
-        try:
-            obj = json.loads(line)
-        except Exception:
-            continue
-        # OpenAI SSE delta
-        choices = obj.get("choices") or []
-        if choices and isinstance(choices[0], dict):
-            delta = choices[0].get("delta") or {}
-            piece = delta.get("content") or ""
-            if not piece and isinstance(choices[0].get("message"), dict):
-                piece = choices[0]["message"].get("content") or ""
-            if piece:
-                parts.append(piece)
-            continue
-        # Ollama NDJSON
-        msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-        piece = msg.get("content") or obj.get("response") or ""
-        if piece:
-            parts.append(piece)
-        if obj.get("done"):
-            break
-        if time.time() - last > idle_timeout:
-            raise TimeoutError(f"no stream data for {idle_timeout}s")
-    return "".join(parts)
-
-
-def _post_compact_stream(url, payload, idle_timeout):
-    """POST with stream=True. Idle timeout resets on every chunk; no hard total cap."""
-    payload = dict(payload)
-    payload["stream"] = True
-    # connect timeout 15s, read timeout = idle so a stall fails but a slow
-    # generation that keeps emitting does not.
-    resp = requests.post(url, json=payload, stream=True, timeout=(15, idle_timeout))
-    try:
-        if resp.status_code != 200:
-            return resp.status_code, resp.text or "", ""
-        text = _read_stream_until_done(resp, idle_timeout)
-        return 200, "", text
-    finally:
-        resp.close()
-
     keep_alive = _keep_alive_for_pass(is_last_pass)
     idle_timeout = compact_http_timeout() or 180
 
@@ -993,6 +935,65 @@ def _post_compact_stream(url, payload, idle_timeout):
             "Compaction skipped; full history will be forwarded."
         )
         return existing_summary, False
+
+
+def _read_stream_until_done(resp, idle_timeout):
+    """Read an SSE or NDJSON stream. Fail only if no bytes arrive for idle_timeout."""
+    parts = []
+    last = time.time()
+    for raw in resp.iter_lines(decode_unicode=True):
+        last = time.time()
+        if raw is None:
+            if time.time() - last > idle_timeout:
+                raise TimeoutError(f"no stream data for {idle_timeout}s")
+            continue
+        line = raw.strip()
+        if not line or line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            line = line[5:].strip()
+        if line == "[DONE]":
+            break
+        try:
+            obj = json.loads(line)
+        except Exception:
+            continue
+        # OpenAI SSE delta
+        choices = obj.get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta") or {}
+            piece = delta.get("content") or ""
+            if not piece and isinstance(choices[0].get("message"), dict):
+                piece = choices[0]["message"].get("content") or ""
+            if piece:
+                parts.append(piece)
+            continue
+        # Ollama NDJSON
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        piece = msg.get("content") or obj.get("response") or ""
+        if piece:
+            parts.append(piece)
+        if obj.get("done"):
+            break
+        if time.time() - last > idle_timeout:
+            raise TimeoutError(f"no stream data for {idle_timeout}s")
+    return "".join(parts)
+
+
+def _post_compact_stream(url, payload, idle_timeout):
+    """POST with stream=True. Idle timeout resets on every chunk; no hard total cap."""
+    payload = dict(payload)
+    payload["stream"] = True
+    # connect timeout 15s, read timeout = idle so a stall fails but a slow
+    # generation that keeps emitting does not.
+    resp = requests.post(url, json=payload, stream=True, timeout=(15, idle_timeout))
+    try:
+        if resp.status_code != 200:
+            return resp.status_code, resp.text or "", ""
+        text = _read_stream_until_done(resp, idle_timeout)
+        return 200, "", text
+    finally:
+        resp.close()
 
 
 def unload_summary_model(compact_backend, compact_model, url_override=None):
