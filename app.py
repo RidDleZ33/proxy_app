@@ -965,7 +965,7 @@ def run_chunked_compaction(
     prompt_overhead_chars = 2000  # system instruction + framing
     logger.info(
         f"[Multi-Pass Compactor]: Progressive passes. "
-        f"Each targets full ~{summary_budget_chars // CHARS_PER_TOKEN} tokens. "
+        f"Each targets full ~{_tok(summary_budget_chars)} tokens. "
         f"Bite shrinks to keep full previous summary + next delta inside summarizer ctx."
     )
 
