@@ -142,24 +142,24 @@ Passthrough routes (`/v1/<path>`, `/api/<path>`) do not compact. Use them for `/
 Two rewrites can change `role=tool` messages:
 
 - **Truncate** (`sanitize_tool_outputs`). If a tool body exceeds `TOOL_TRUNCATE_RATIO * num_ctx * CHARS_PER_TOKEN`, keep the first and last half of that budget and insert a middle marker with the removed character count.
-- **Dedupe** (`deduplicate_tool_outputs`). Walk the list from the end; the newest copy of a given tool-body MD5 is kept, older copies become a one-line notice.
+- **Dedupe** (`deduplicate_tool_outputs`). Collapses identical tool bodies to a one-line notice. Runs **only on the compact path** (overflow fed to the summarizer, and the active window after a successful compact). It is not applied on ordinary turns, because rewriting a tool message that was already forwarded invalidates the prefix cache.
 
-Those rewrites save tokens. They also change bytes that already sat in the llama.cpp prefix cache. Dedupe is the worse offender: because it walks from the tail, a *new* duplicate on this turn rewrites an *earlier* tool message, so the prefix is no longer a byte-for-byte match and the cache rebuilds.
+Those rewrites save tokens. Truncation is deterministic, so it is safe on every turn. Dedupe is not: a duplicate that appears in already-cached history changes bytes in the prefix.
 
-`TOOL_OUTPUT_MUTATIONS` chooses when those two rewrites run:
+`TOOL_OUTPUT_MUTATIONS` chooses when truncation runs. Dedupe always waits for a compact (unless the mode is `never`).
 
 | Value | Forwarded chat payload | Compact / summarizer input |
 |---|---|---|
-| `always` **(default)** | Truncate+dedupe every request, before the trigger check. Truncation is deterministic (same body + limit → same head/banner/tail), so repeated truncation of the same oversized tool result does not invalidate the llama.cpp prefix cache. | Same (already rewritten). |
-| `compact_only` | Original tool text on ordinary turns. After a successful compact, truncate+dedupe the **active window only**. | Truncate+dedupe a copy of the overflow before it is sent to the summarizer. |
+| `always` **(default)** | Truncate every request, before the trigger check. No dedupe. | Truncate+dedupe the overflow. After a successful compact, truncate+dedupe the new active window. |
+| `compact_only` | Original tool text on ordinary turns. After a successful compact, truncate+dedupe the **active window**. | Truncate+dedupe a copy of the overflow before it is sent to the summarizer. |
 | `never` | Never rewrite tool results. | Overflow is sent as-is. Individual tool bodies are still clipped to 2000 characters *inside* the summarizer prompt builder so a compact pass cannot blow its own context. |
 
 Accepted aliases: `true` / `on` / `1` / `yes` / `all` → `always`; `false` / `off` / `0` / `no` / `none` → `never`; anything else (including empty) → `compact_only`.
 
 **When to use which**
 
-- `always` — default. Caps a single huge tool result on every turn (even while the thread is still under the trigger) and saves tokens. Deterministic truncation keeps the model's view stable, so the prefix cache stays warm for the same truncated body. Cache only rebuilds if a previously-short tool later crosses the limit, or if dedupe rewrites an earlier message.
-- `compact_only` — leave live tool results untouched until a compact fires. You pay the full tool-token cost until then; after a compact the prefix was going to rebuild anyway.
+- `always` — default. Caps a single huge tool result on every turn. Deterministic truncation keeps the prefix cache warm. Dedupe happens only when a compact already rebuilds the prefix.
+- `compact_only` — leave live tool results untouched until a compact fires.
 - `never` — raw tool text always. Only the summarizer’s internal 2000-char clip still applies.
 
 Hashes used as anchors are computed on the **original** message, so switching this flag does not orphan existing `last_anchor` rows.

@@ -660,9 +660,10 @@ def deduplicate_tool_outputs(messages, prune_older=False):
     Collapse identical tool bodies.
 
     Default (prune_older=False): walk oldest → newest. The first copy of a
-    body is kept verbatim; later duplicates are replaced. Historical messages
-    that were sent in full stay in full, so the prefix cache is not invalidated
-    by a new duplicate appearing.
+    body is kept verbatim; later duplicates are replaced.
+
+    Only call this on a compact path. Rewriting a tool message that was
+    already forwarded invalidates the prefix cache.
 
     prune_older=True: walk newest → oldest and rewrite earlier copies. Use this
     only on a compact path, where the prefix is rebuilt anyway.
@@ -1194,8 +1195,9 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
 
     messages = stamp_stable_hashes(messages)
     if TOOL_OUTPUT_MUTATIONS == "always":
+        # Truncation only. Dedupe rewrites already-cached tool messages and
+        # invalidates the prefix, so it runs only on the compact path.
         messages = sanitize_tool_outputs(messages, TOOL_TRUNCATE_LIMIT)
-        messages = deduplicate_tool_outputs(messages)
 
     # Pins are applied only at compaction (see compact success path). Scanning
     # and injecting on every turn would change the system prefix mid-cache.
@@ -1337,12 +1339,13 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
                 update_chat_state(root_key, updated_summary, new_anchor_hash, latest_pins)
                 latest_summary = updated_summary
                 last_compacted_hash = new_anchor_hash
-                if TOOL_OUTPUT_MUTATIONS == "compact_only":
+                # Prefix is rebuilt by the compact, so collapsing duplicate tool
+                # bodies in the new active window is free.
+                if TOOL_OUTPUT_MUTATIONS != "never":
                     recent_untouched = sanitize_tool_outputs(recent_untouched, TOOL_TRUNCATE_LIMIT)
                     recent_untouched = deduplicate_tool_outputs(recent_untouched)
                     logger.info(
-                        "[Tool Guard]: compact_only — truncated/deduped tool results in the "
-                        "post-compact active window only."
+                        "[Tool Guard]: post-compact active window truncated and deduped."
                     )
             else:
                 logger.error(
