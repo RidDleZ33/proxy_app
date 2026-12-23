@@ -633,11 +633,14 @@ def sanitize_tool_outputs(messages, max_tool_limit):
     """Truncate oversized tool bodies. Idempotent: a body that already carries
     the truncation banner is left as-is, so an echoed cleaned payload does not
     get cut again and the prefix stays stable.
+
+    Returns messages. Logs index, sizes, and a source hash for each cut.
     """
     sanitized = []
     truncated_count = 0
+    details = []
     banner = "[SYSTEM WARNING: TOOL OUTPUT EXCEEDED SAFETY LIMIT."
-    for m in messages:
+    for idx, m in enumerate(messages):
         msg = dict(m)
         role = msg.get("role")
         if role == "tool" or "tool_call_id" in msg:
@@ -650,16 +653,29 @@ def sanitize_tool_outputs(messages, max_tool_limit):
                 head = content[:half_limit]
                 tail = content[-half_limit:]
                 removed = len(content) - max_tool_limit
-                msg["content"] = (
+                new_content = (
                     f"{head}\n\n"
                     f"{banner} "
                     f"TRUNCATED {removed} CHARACTERS FROM THE MIDDLE.]\n\n"
                     f"{tail}"
                 )
+                msg["content"] = new_content
                 truncated_count += 1
+                details.append((
+                    idx,
+                    len(content),
+                    len(new_content),
+                    hashlib.md5(content.encode("utf-8")).hexdigest()[:8],
+                ))
         sanitized.append(msg)
     if truncated_count:
-        logger.info(f"[Tool Guard]: Truncated {truncated_count} massive tool response(s).")
+        bits = ", ".join(
+            f"idx={i} in={_tok(a)}tok out={_tok(b)}tok src={h}"
+            for i, a, b, h in details
+        )
+        logger.info(
+            f"[Tool Guard]: Truncated {truncated_count} massive tool response(s): {bits}"
+        )
     return sanitized
 
 
@@ -1422,9 +1438,15 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     # prompt copy is unnecessary; markers live in assistant turns.
     final_payload = strip_internal_fields(final_payload)
     final_chars = sum(estimate_length(m) for m in final_payload)
+    # Fingerprint the prefix so a cache miss can be matched to a changed message.
+    sys_hash = hashlib.md5(structured_system_prompt.encode("utf-8")).hexdigest()[:8]
+    prefix_src = "".join(
+        f"{m.get('role','')}:{str(m.get('content',''))[:200]}" for m in final_payload[:8]
+    )
+    prefix_hash = hashlib.md5(prefix_src.encode("utf-8")).hexdigest()[:8]
     logger.info(
         f"[Proxy Complete]: req={req_id} Returning cleaned payload -> ~{_tok(final_chars)} tokens "
-        f"across {len(final_payload)} msgs."
+        f"across {len(final_payload)} msgs. sys={sys_hash} prefix8={prefix_hash}"
     )
     return final_payload
 
