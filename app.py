@@ -630,13 +630,21 @@ def strip_think_tags(text):
 
 
 def sanitize_tool_outputs(messages, max_tool_limit):
+    """Truncate oversized tool bodies. Idempotent: a body that already carries
+    the truncation banner is left as-is, so an echoed cleaned payload does not
+    get cut again and the prefix stays stable.
+    """
     sanitized = []
     truncated_count = 0
+    banner = "[SYSTEM WARNING: TOOL OUTPUT EXCEEDED SAFETY LIMIT."
     for m in messages:
         msg = dict(m)
         role = msg.get("role")
         if role == "tool" or "tool_call_id" in msg:
             content = str(msg.get("content", ""))
+            if banner in content:
+                sanitized.append(msg)
+                continue
             if len(content) > max_tool_limit:
                 half_limit = max_tool_limit // 2
                 head = content[:half_limit]
@@ -644,7 +652,7 @@ def sanitize_tool_outputs(messages, max_tool_limit):
                 removed = len(content) - max_tool_limit
                 msg["content"] = (
                     f"{head}\n\n"
-                    f"[SYSTEM WARNING: TOOL OUTPUT EXCEEDED SAFETY LIMIT. "
+                    f"{banner} "
                     f"TRUNCATED {removed} CHARACTERS FROM THE MIDDLE.]\n\n"
                     f"{tail}"
                 )
