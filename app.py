@@ -202,6 +202,11 @@ PINS_RATIO = _env_float("PINS_RATIO", 0.05)
 MAX_PIN_CHARS = _env_int("MAX_PIN_CHARS", 4000)
 INJECT_BOOKMARK_DIRECTIVE = _env_bool("INJECT_BOOKMARK_DIRECTIVE", True)
 
+# Freeze the base system prompt on the first turn of a chat. Later turns
+# reuse the stored copy so a client that mutates the system message
+# (Open WebUI memory injection, etc.) cannot break the prefix cache.
+FREEZE_SYSTEM_PROMPT = _env_bool("FREEZE_SYSTEM_PROMPT", True)
+
 DEFAULT_SYSTEM_DIRECTIVE = (
     "\n\n---\n"
     "[SYSTEM DIRECTIVE: ACTIVE EXECUTION RULES & CONSTRAINTS]\n"
@@ -218,7 +223,8 @@ logger.info(
     f"summary_model={SUMMARY_MODEL or 'auto'} summary_backend={SUMMARY_BACKEND} "
     f"summary_ctx={SUMMARY_CTX_TOKENS} keep_alive={SUMMARY_KEEP_ALIVE} compact_timeout={COMPACT_TIMEOUT} "
     f"cache_db={CACHE_DB} inject_directive={INJECT_SYSTEM_DIRECTIVE} "
-    f"pins_enabled={PINS_ENABLED} tool_mutations={TOOL_OUTPUT_MUTATIONS}"
+    f"pins_enabled={PINS_ENABLED} tool_mutations={TOOL_OUTPUT_MUTATIONS} "
+    f"freeze_system={FREEZE_SYSTEM_PROMPT}"
 )
 
 app = Flask(__name__)
@@ -241,12 +247,17 @@ def _ensure_cache_table():
                 summary TEXT,
                 last_anchor TEXT,
                 pins TEXT,
+                frozen_system TEXT,
                 updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
             )
         """)
         # Migration for existing DBs created before pins column
         try:
             conn.execute("ALTER TABLE chat_cache ADD COLUMN pins TEXT")
+        except sqlite3.OperationalError:
+            pass  # column already exists
+        try:
+            conn.execute("ALTER TABLE chat_cache ADD COLUMN frozen_system TEXT")
         except sqlite3.OperationalError:
             pass  # column already exists
         conn.commit()
@@ -261,7 +272,7 @@ def get_or_create_chat_state(root_hash):
     conn = _get_db_connection()
     try:
         cursor = conn.execute(
-            "SELECT summary, last_anchor, pins FROM chat_cache WHERE root_hash = ?",
+            "SELECT summary, last_anchor, pins, frozen_system FROM chat_cache WHERE root_hash = ?",
             (root_hash,),
         )
         row = cursor.fetchone()
@@ -273,13 +284,18 @@ def get_or_create_chat_state(root_hash):
                     pins = []
             except (json.JSONDecodeError, TypeError):
                 pins = []
-            return {"summary": row[0] or "", "last_anchor": row[1], "pins": pins}
-        return {"summary": "", "last_anchor": None, "pins": []}
+            return {
+                "summary": row[0] or "",
+                "last_anchor": row[1],
+                "pins": pins,
+                "frozen_system": row[3],
+            }
+        return {"summary": "", "last_anchor": None, "pins": [], "frozen_system": None}
     finally:
         conn.close()
 
 
-def update_chat_state(root_hash, summary, last_anchor, pins=None):
+def update_chat_state(root_hash, summary, last_anchor, pins=None, frozen_system=None):
     """Single IMMEDIATE transaction so two in-flight turns cannot split summary vs anchor vs pins."""
     if pins is None:
         pins = []
@@ -287,9 +303,18 @@ def update_chat_state(root_hash, summary, last_anchor, pins=None):
     conn = _get_db_connection()
     try:
         conn.execute("BEGIN IMMEDIATE")
+        # Preserve an existing frozen_system if the caller did not pass one.
+        if frozen_system is None:
+            cur = conn.execute(
+                "SELECT frozen_system FROM chat_cache WHERE root_hash = ?",
+                (root_hash,),
+            )
+            existing = cur.fetchone()
+            if existing:
+                frozen_system = existing[0]
         conn.execute(
-            "INSERT OR REPLACE INTO chat_cache (root_hash, summary, last_anchor, pins, updated_at) VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)",
-            (root_hash, summary, last_anchor, pins_json),
+            "INSERT OR REPLACE INTO chat_cache (root_hash, summary, last_anchor, pins, frozen_system, updated_at) VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)",
+            (root_hash, summary, last_anchor, pins_json, frozen_system),
         )
         conn.execute(
             """
@@ -1209,6 +1234,7 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
     latest_summary = chat_state["summary"]
     last_compacted_hash = chat_state["last_anchor"]
     latest_pins = chat_state.get("pins") or []
+    frozen_system = chat_state.get("frozen_system")
 
     logger.info(
         f"[Chat Thread]: req={req_id} key={root_key[:16]}... source={key_source} "
@@ -1240,6 +1266,27 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
         system_msgs[0]["content"] = cleaned_sys
         if embedded_anchor:
             anchor_from_echo = embedded_anchor
+        # Freeze the base system prompt on the first turn. Later turns reuse
+        # the stored copy so a client mutation cannot break the prefix.
+        if FREEZE_SYSTEM_PROMPT:
+            if frozen_system is None:
+                frozen_system = cleaned_sys
+                update_chat_state(
+                    root_key, latest_summary, last_compacted_hash, latest_pins, frozen_system
+                )
+                logger.info(
+                    f"[System Freeze]: locked base system prompt "
+                    f"(~{_tok(len(frozen_system))} tokens) for this chat."
+                )
+            elif cleaned_sys != frozen_system:
+                logger.warning(
+                    f"[System Freeze]: incoming system differs from frozen copy "
+                    f"(in={_tok(len(cleaned_sys))}tok frozen={_tok(len(frozen_system))}tok). "
+                    f"Using frozen."
+                )
+                system_msgs[0]["content"] = frozen_system
+            else:
+                system_msgs[0]["content"] = frozen_system
     if last_compacted_hash:
         found = False
         for idx in range(len(conversation) - 1, -1, -1):
@@ -1528,6 +1575,7 @@ def get_version():
         "cache_db": CACHE_DB,
         "inject_directive": INJECT_SYSTEM_DIRECTIVE,
         "pins_enabled": PINS_ENABLED,
+        "freeze_system_prompt": FREEZE_SYSTEM_PROMPT,
         "pins_ratio": PINS_RATIO,
         "chars_per_token": CHARS_PER_TOKEN,
         "tool_output_mutations": TOOL_OUTPUT_MUTATIONS,

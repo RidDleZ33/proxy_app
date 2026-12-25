@@ -166,6 +166,16 @@ Hashes used as anchors are computed on the **original** message, so switching th
 
 ---
 
+## System prompt freeze
+
+`FREEZE_SYSTEM_PROMPT` (default `true`) locks the base system prompt on the first turn of a chat. The cleaned system content (after stripping any prior proxy injections) is stored in `chat_cache.frozen_system`. Later turns reuse that copy and ignore whatever the client sends.
+
+This protects the prefix cache from clients that mutate the system message mid-chat. Open WebUI's memory system, for example, injects context into the system prompt on later turns, which changes the first tokens and forces a full recompute.
+
+When the incoming system differs from the frozen copy, a warning is logged and the frozen copy is used. Set `FREEZE_SYSTEM_PROMPT=false` to always use the incoming system prompt.
+
+---
+
 ## Summarizer
 
 `resolve_compact_target(chat_backend, chat_model)`:
@@ -203,6 +213,8 @@ CREATE TABLE chat_cache (
     root_hash   TEXT PRIMARY KEY,
     summary     TEXT,
     last_anchor TEXT,
+    pins        TEXT,
+    frozen_system TEXT,
     updated_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 ```
