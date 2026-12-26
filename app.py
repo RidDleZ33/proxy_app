@@ -1243,6 +1243,15 @@ def process_and_tier_messages(messages, body, chat_model=None, chat_backend="lla
 
     num_ctx, TRIGGER_CHARS, TARGET_ACTIVE_CHARS, SUMMARY_BUDGET_CHARS, CHUNK_LIMIT_CHARS, TOOL_TRUNCATE_LIMIT = calculate_dynamic_thresholds(body)
 
+    # Raw size before any truncation or stripping, so a gap between what the
+    # client sent and what we estimate is visible.
+    raw_chars = sum(len(str(m.get("content", ""))) for m in messages)
+    raw_tool_calls = sum(len(str(m.get("tool_calls", ""))) for m in messages if m.get("tool_calls"))
+    logger.info(
+        f"[Incoming]: {len(messages)} msgs, raw content {_tok(raw_chars)} tokens "
+        f"({raw_chars} chars), tool_calls {_tok(raw_tool_calls)} tokens"
+    )
+
     messages = stamp_stable_hashes(messages)
     if TOOL_OUTPUT_MUTATIONS == "always":
         # Truncation only. Dedupe rewrites already-cached tool messages and
